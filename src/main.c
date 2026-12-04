@@ -235,19 +235,26 @@
      return NULL;
  }
 
+ /* Read the nickname already stored for the console profile. */
+ static int read_local_username(const char *uid, char username[17]) {
+     char path[MAX_PATH_LEN];
+     snprintf(path, sizeof(path), "/user/home/%s/username.dat", uid);
+     username[0] = 0;
+     int fd = open(path, O_RDONLY);
+     if (fd < 0) return -1;
+     ssize_t bytes;
+     do {
+         bytes = read(fd, username, 16);
+     } while (bytes < 0 && errno == EINTR);
+     close(fd);
+     username[bytes > 0 ? bytes : 0] = 0;
+     return username[0] ? 0 : -1;
+ }
+
  /* ── Account ID lookup via registry ─────────────────────────────── */
  static int get_account_id_for_user(const char *uid_hex, uint64_t *account_id) {
-     /* Read username from /user/home/<uid>/username.dat */
-     char upath[MAX_PATH_LEN];
-     snprintf(upath, sizeof(upath), "/user/home/%s/username.dat", uid_hex);
-     char username[17] = {0};
-     int fd = open(upath, O_RDONLY);
-     if (fd >= 0) {
-         read(fd, username, 16);
-         username[16] = 0;
-         close(fd);
-     }
-     if (!username[0]) return -1;
+     char username[17];
+     if (read_local_username(uid_hex, username) < 0) return -1;
 
      /* Iterate registry accounts 1-16, match by name */
      for (int i = 1; i <= 16; i++) {
@@ -864,14 +871,6 @@
      g_cloud_state.last_error[0] = 0;
      snprintf(g_cloud_state.active, sizeof(g_cloud_state.active), "%s", active ? active : "Cloud upload");
      pthread_mutex_unlock(&g_cloud_mtx);return 0;
- }
-
- static void cloud_set_progress(int progress, const char *remote) {
-     pthread_mutex_lock(&g_cloud_mtx);
-     g_cloud_state.progress = progress;
-     if (remote && remote[0])
-         snprintf(g_cloud_state.last_remote, sizeof(g_cloud_state.last_remote), "%s", remote);
-     pthread_mutex_unlock(&g_cloud_mtx);
  }
 
 static void cloud_set_step(int progress, const char *active, const char *remote) {
@@ -3412,12 +3411,26 @@ static void cloud_prune_backup_series(const char *written_path, int keep_last) {
 }
 
 static int cloud_queue_staged_zip(const char *stage_path, const char *filename,
-                                  char *err, size_t err_sz) {
+                                  const char *profile_folder, char *err, size_t err_sz) {
     mkdir("/data", 0777);
     mkdir("/data/garlic", 0777);
     mkdir(CLOUD_QUEUE_DIR, 0777);
     char path[MAX_PATH_LEN];
-    snprintf(path, sizeof(path), "%s/%s", CLOUD_QUEUE_DIR, filename);
+    if (profile_folder) {
+        /* Keep the display name out of the flat queue ID and HTTP attachment name. */
+        static const char hex[] = "0123456789abcdef";
+        char encoded[80];
+        size_t used = 0;
+        for (const unsigned char *p = (const unsigned char *)profile_folder; *p; p++) {
+            encoded[used++] = hex[*p >> 4];
+            encoded[used++] = hex[*p & 15];
+        }
+        encoded[used] = 0;
+        snprintf(path, sizeof(path), "%s/%.*s@%s.zip", CLOUD_QUEUE_DIR,
+                 (int)strlen(filename) - 4, filename, encoded);
+    } else {
+        snprintf(path, sizeof(path), "%s/%s", CLOUD_QUEUE_DIR, filename);
+    }
     return cloud_copy_file_atomic(stage_path, path, err, err_sz);
 }
 
@@ -3589,7 +3602,8 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      closedir(d);
  }
 
- static int cloud_collect_title_files(const char *title_id, zip_file_t **out_files,
+ /* NULL selects the legacy manual title backup. An empty UID selects emulator files. */
+ static int cloud_collect_title_files(const char *title_id, const char *uid, zip_file_t **out_files,
                                       char ***out_names, char ***out_allocs,
                                       int *out_nfiles, int *out_nallocs,
                                       char *err, size_t err_sz) {
@@ -3612,14 +3626,21 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
 
      int nfiles = 0, nallocs = 0;
      for (int i = 0; i < g_save_count; i++) {
-         if (strcmp(g_saves[i].title_id, title_id) != 0 || g_saves[i].is_usb) continue;
+         if (g_saves[i].is_usb || strcmp(g_saves[i].title_id, title_id) != 0 ||
+             (uid && strcmp(g_saves[i].user_id, uid) != 0)) continue;
          struct stat fst;
          if (stat(g_saves[i].path, &fst) < 0 || !S_ISREG(fst.st_mode)) continue;
 
+         char *path = strdup(g_saves[i].path);
          names[nfiles] = malloc(512);
-         if (!names[nfiles]) continue;
+         if (!path || !names[nfiles]) {
+             free(path);
+             free(names[nfiles]);
+             goto no_memory;
+         }
+         allocs[nallocs++] = path;
          snprintf(names[nfiles], 512, "%s/%s", title_id, g_saves[i].save_name);
-         zfiles[nfiles].path = g_saves[i].path;
+         zfiles[nfiles].path = path;
          zfiles[nfiles].name = names[nfiles];
          nfiles++;
 
@@ -3631,11 +3652,11 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              char *sl = strrchr(dir, '/');
              if (sl) *(sl + 1) = 0;
              char *bin_path = malloc(MAX_PATH_LEN);
-             if (!bin_path) continue;
+             if (!bin_path) goto no_memory;
              snprintf(bin_path, MAX_PATH_LEN, "%s%s.bin", dir, savename);
              if (stat(bin_path, &fst) == 0 && S_ISREG(fst.st_mode)) {
                  names[nfiles] = malloc(512);
-                 if (!names[nfiles]) { free(bin_path); continue; }
+                 if (!names[nfiles]) { free(bin_path); goto no_memory; }
                  snprintf(names[nfiles], 512, "%s/%s.bin", title_id, savename);
                  zfiles[nfiles].path = bin_path;
                  zfiles[nfiles].name = names[nfiles];
@@ -3646,7 +3667,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              }
          }
      }
-     if (pe_is_title(title_id))
+     if (pe_is_title(title_id) && (!uid || !uid[0]))
          pe_collect_files(title_id, PE_SAVE_ROOT, "", PE_SAVE_DEPTH, &zfiles, &names, &allocs,
                           &nfiles, &nallocs, &cap);
 
@@ -3662,6 +3683,13 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      *out_nfiles = nfiles;
      *out_nallocs = nallocs;
      return 0;
+
+ no_memory:
+     for (int i = 0; i < nfiles; i++) free(names[i]);
+     for (int i = 0; i < nallocs; i++) free(allocs[i]);
+     free(zfiles); free(names); free(allocs);
+     snprintf(err, err_sz, "Out of memory");
+     return -1;
  }
 
  static void cloud_free_title_files(char **names, char **allocs, int nfiles, int nallocs,
@@ -3722,7 +3750,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      zip_file_t *zfiles = NULL;
      char **names = NULL, **allocs = NULL;
      int nfiles = 0, nallocs = 0;
-     if (cloud_collect_title_files(title_id, &zfiles, &names, &allocs,
+     if (cloud_collect_title_files(title_id, NULL, &zfiles, &names, &allocs,
                                    &nfiles, &nallocs, err, err_sz) < 0) {
          return -1;
      }
@@ -3959,272 +3987,324 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      pthread_attr_destroy(&attr);
  }
 
- static void *cloud_upload_thread(void *arg) {
-     cloud_job_args_t *job = (cloud_job_args_t *)arg;
-     char err[256] = {0};
-     char remote_dir[768] = {0};
-     char remote_name[256] = {0};
-     char remote_full[1024] = {0};
-     cloud_config_t cfg;
+ typedef struct {
+     char uid[sizeof(((save_entry_t *)0)->user_id)];
+     char folder[40];
+     int needs_suffix;
+ } backup_profile_t;
 
-     if (cloud_load_config(&cfg, err, sizeof(err)) < 0) {
-         cloud_set_done(0, err, NULL);
-         free(job);
-         return NULL;
+ static void backup_profile_folder(const char *uid, char folder[40]) {
+     char nickname[17];
+     if (read_local_username(uid, nickname) < 0) {
+         folder[0] = 0;
+         return;
      }
-     if (!cfg.enabled) {
-         cloud_set_done(0, "Cloud backup is disabled in config", NULL);
-         free(job);
-         return NULL;
+     sanitize_filename(nickname);
+     for (char *p = nickname; *p; p++) {
+         unsigned char c = (unsigned char)*p;
+         if (c < 32 || c == 127 || c == '~') *p = '_';
      }
-     char *iobuf = malloc(BUF_SIZE);
-     if (!iobuf) {
-         cloud_set_done(0, "Out of memory", NULL);
-         free(job);
-         return NULL;
-     }
+     size_t len = strlen(nickname);
+     while (len && (nickname[len - 1] == '.' || nickname[len - 1] == ' '))
+         nickname[--len] = 0;
+     const char *name = nickname;
+     while (*name == ' ') name++;
+     snprintf(folder, 40, "%s", name);
+ }
 
-     pthread_mutex_lock(&g_mtx);
-     if (g_mounted) unmount_save();
-     scan_saves();
-     cloud_set_progress(10, NULL);
+ static int backup_reserved_folder(const char *name) {
+     static const char *const reserved[] = {"all", "system", "CON", "PRN", "AUX", "NUL"};
+     size_t len = strcspn(name, ".");
+     for (size_t i = 0; i < sizeof(reserved) / sizeof(*reserved); i++)
+         if (strlen(reserved[i]) == len && strncasecmp(name, reserved[i], len) == 0) return 1;
+     return len == 4 && (strncasecmp(name, "COM", 3) == 0 || strncasecmp(name, "LPT", 3) == 0) &&
+            name[3] >= '1' && name[3] <= '9';
+ }
 
-     int ret = -1;
-     int mtx_locked = 1;
-     zip_file_t *upload_files = NULL;
-     int upload_nfiles = 0;
-     zip_file_t *zfiles = NULL;
-     char **names = NULL, **allocs = NULL;
-     int nfiles = 0, nallocs = 0;
-     char **path_copies = NULL;
-     int path_copy_count = 0;
-     zip_file_t files[2];
-     char file_names[2][512];
-     char bin_path[MAX_PATH_LEN] = {0};
+ /* Called with g_mtx held. The caller owns the list across subsequent scans. */
+ static int cloud_auto_profiles(const char *title_id, backup_profile_t **out) {
+     backup_profile_t *profiles = calloc((size_t)g_save_count + 1, sizeof(*profiles));
+     *out = profiles;
+     if (!profiles) return -1;
+     int count = 0;
+     for (int i = 0; i < g_save_count; i++) {
+         const save_entry_t *save = &g_saves[i];
+         if (save->is_usb || !save->user_id[0] || strcmp(save->title_id, title_id) != 0)
+             continue;
+         int existing = 0;
+         while (existing < count && strcmp(profiles[existing].uid, save->user_id) != 0) existing++;
+         if (existing < count) continue;
 
-     if (job->is_title) {
-         if (!cloud_title_is_watched(&cfg, job->title_id)) {
-             snprintf(err, sizeof(err), "Title %s is not in watch_titles", job->title_id);
-         } else if (cloud_collect_title_files(job->title_id, &zfiles, &names, &allocs,
-                                               &nfiles, &nallocs, err, sizeof(err)) == 0) {
-             char stamp[32];
-             cloud_timestamp(stamp, sizeof(stamp));
-             cloud_remote_dir(&cfg, job->title_id, "all", remote_dir, sizeof(remote_dir));
-             snprintf(remote_name, sizeof(remote_name), "%s_%s_all_enc.zip", stamp, job->title_id);
-             sanitize_filename(remote_name);
-             snprintf(remote_full, sizeof(remote_full), "%s/%s", remote_dir, remote_name);
-             cloud_set_progress(25, remote_full);
-             path_copies = calloc((size_t)nfiles, sizeof(char *));
-             if (!path_copies) {
-                 snprintf(err, sizeof(err), "Out of memory");
-             } else {
-                 for (int i = 0; i < nfiles; i++) {
-                     path_copies[i] = strdup(zfiles[i].path);
-                     if (!path_copies[i]) {
-                         snprintf(err, sizeof(err), "Out of memory");
-                         break;
-                     }
-                     zfiles[i].path = path_copies[i];
-                 }
-                 if (!err[0]) {
-                     upload_files = zfiles;
-                     upload_nfiles = nfiles;
-                     path_copy_count = nfiles;
-                 }
+         backup_profile_t *profile = &profiles[count++];
+         snprintf(profile->uid, sizeof(profile->uid), "%s", save->user_id);
+         backup_profile_folder(profile->uid, profile->folder);
+         if (profile->folder[0]) {
+             profile->needs_suffix = backup_reserved_folder(profile->folder);
+             for (int j = 0; j < existing; j++) {
+                 if (strcasecmp(profiles[j].folder, profile->folder) != 0) continue;
+                 profiles[j].needs_suffix = 1;
+                 profile->needs_suffix = 1;
              }
          }
-     } else {
-         save_entry_t *s = NULL;
-         for (int i = 0; i < g_save_count; i++) {
-             if (!g_saves[i].is_usb &&
-                 strcmp(g_saves[i].path, job->save.path) == 0 &&
-                 strcmp(g_saves[i].title_id, job->save.title_id) == 0) {
-                 s = &g_saves[i];
-                 break;
+     }
+     for (int i = 0; i < count; i++) {
+         backup_profile_t *profile = &profiles[i];
+         if (!profile->folder[0]) {
+             snprintf(profile->folder, sizeof(profile->folder), "User~%s", profile->uid);
+         } else if (profile->needs_suffix) {
+             if (backup_reserved_folder(profile->folder)) {
+                 /* A device name remains reserved when followed by an extension. */
+                 char *dot = strchr(profile->folder, '.');
+                 if (dot) *dot = '_';
              }
-         }
-         if (!s) {
-             snprintf(err, sizeof(err), "Save no longer exists");
-         } else if (!cloud_title_is_watched(&cfg, s->title_id)) {
-             snprintf(err, sizeof(err), "Title %s is not in watch_titles", s->title_id);
-         } else if (cloud_build_single_files(&job->save, files, file_names, bin_path, &nfiles) == 0) {
-             char stamp[32], safe_save[128];
-             cloud_timestamp(stamp, sizeof(stamp));
-             snprintf(safe_save, sizeof(safe_save), "%s", s->save_name);
-             sanitize_filename(safe_save);
-             cloud_remote_dir(&cfg, s->title_id, s->user_id, remote_dir, sizeof(remote_dir));
-             snprintf(remote_name, sizeof(remote_name), "%s_%s_%s_enc.zip",
-                      stamp, s->title_id, safe_save);
-             sanitize_filename(remote_name);
-             snprintf(remote_full, sizeof(remote_full), "%s/%s", remote_dir, remote_name);
-             cloud_set_progress(25, remote_full);
-             upload_files = files;
-             upload_nfiles = nfiles;
-         } else {
-             snprintf(err, sizeof(err), "Cannot read save file");
+             size_t len = strlen(profile->folder);
+             snprintf(profile->folder + len, sizeof(profile->folder) - len, "~%s", profile->uid);
          }
      }
-
-     if (mtx_locked) {
-         pthread_mutex_unlock(&g_mtx);
-         mtx_locked = 0;
+     if (pe_is_title(title_id)) {
+         uint64_t sig = 0;
+         pe_signature(PE_SAVE_ROOT, "", PE_SAVE_DEPTH, &sig);
+         if (sig) count++;
      }
+     return count;
+ }
 
-    int final_success_count = 0, final_target_count = 0;
-    if (upload_files && upload_nfiles > 0 && !err[0]) {
-        int success_count = 0, fail_count = 0, target_done = 0;
-        int target_total = 0;
-        char target_path[MAX_PATH_LEN] = {0};
-        char stage_path[MAX_PATH_LEN] = {0};
-        char all_paths[1024] = {0};
-        char target_err[256] = {0};
-        char step_msg[128] = {0};
-        const char *target_title = job->is_title ? job->title_id : job->save.title_id;
-        const char *target_user = job->is_title ? "all" : job->save.user_id;
-        int drive_queue_enabled = job->auto_job && cfg.targets.drive_enabled &&
-                                  cfg.auto_backup.queue_for_browser_drive &&
-                                  job->is_title && strcmp(cfg.drive.mode, "browser") == 0;
+ /* Stage once and publish the same ZIP to each enabled destination. */
+ static int cloud_publish_backup(const cloud_config_t *cfg, const char *target_title,
+                             const char *target_user, const char *remote_name,
+                             const zip_file_t *files, int nfiles, char *iobuf,
+                             int auto_job, const char *profile_folder, int progress, int span,
+                             int *completed, int *attempted,
+                             char *result, size_t result_sz, char *err, size_t err_sz) {
+    char remote_dir[768], remote_full[1024];
+    cloud_remote_dir(cfg, target_title, target_user, remote_dir, sizeof(remote_dir));
+    snprintf(remote_full, sizeof(remote_full), "%s/%s", remote_dir, remote_name);
 
-        if (cfg.targets.local.enabled) target_total++;
-        if (cfg.targets.usb.enabled) target_total++;
-        if (cfg.targets.ftp_enabled) target_total++;
-        if (drive_queue_enabled) target_total++;
-        final_target_count = target_total;
-
-        if (target_total <= 0) {
-            snprintf(err, sizeof(err), "No backup targets are enabled");
-            ret = -1;
-        } else {
-            cloud_set_step(30, "Packaging backup ZIP", remote_full);
-            if (cloud_stage_zip_file(remote_name, upload_files, upload_nfiles, iobuf,
-                                     stage_path, sizeof(stage_path), err, sizeof(err)) < 0) {
-                ret = -1;
-            }
-        }
-
-        if (stage_path[0] && cfg.targets.local.enabled) {
-            target_err[0] = 0;
-            target_done++;
-            int ok = cloud_copy_staged_zip_target(stage_path, cfg.targets.local.path,
-                                                  target_title, target_user, remote_name,
-                                                  target_path, sizeof(target_path),
-                                                  target_err, sizeof(target_err)) == 0;
-            if (ok) {
-                success_count++;
-                snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
-                         "%slocal:%s", all_paths[0] ? "; " : "", target_path);
-                cloud_prune_backup_series(target_path, cfg.targets.keep_last);
-            } else {
-                fail_count++;
-                snprintf(err + strlen(err), sizeof(err) - strlen(err), "%slocal: %s",
-                         err[0] ? "; " : "", target_err);
-            }
-            snprintf(step_msg, sizeof(step_msg), "Local backup %s (%d/%d)",
-                     ok ? "done" : "failed", target_done, target_total);
-            cloud_set_step(35 + (target_done * 60 / target_total), step_msg,
-                           ok ? target_path : remote_full);
-            notify("Garlic SaveMgr: %s", step_msg);
-        }
-
-        if (stage_path[0] && cfg.targets.usb.enabled) {
-            target_err[0] = 0;
-            target_done++;
-            int ok = cloud_copy_staged_zip_target(stage_path, cfg.targets.usb.path,
-                                                  target_title, target_user, remote_name,
-                                                  target_path, sizeof(target_path),
-                                                  target_err, sizeof(target_err)) == 0;
-            if (ok) {
-                success_count++;
-                snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
-                         "%susb:%s", all_paths[0] ? "; " : "", target_path);
-                cloud_prune_backup_series(target_path, cfg.targets.keep_last);
-            } else {
-                fail_count++;
-                snprintf(err + strlen(err), sizeof(err) - strlen(err), "%susb: %s",
-                         err[0] ? "; " : "", target_err);
-            }
-            snprintf(step_msg, sizeof(step_msg), "USB backup %s (%d/%d)",
-                     ok ? "done" : "failed", target_done, target_total);
-            cloud_set_step(35 + (target_done * 60 / target_total), step_msg,
-                           ok ? target_path : remote_full);
-            notify("Garlic SaveMgr: %s", step_msg);
-        }
-
-        if (stage_path[0] && cfg.targets.ftp_enabled) {
-            target_err[0] = 0;
-            target_done++;
-            int ok = cloud_upload_zip_file(&cfg, remote_dir, remote_name, stage_path,
-                                           iobuf, target_err, sizeof(target_err)) == 0;
-            if (ok) {
-                success_count++;
-                snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
-                         "%sftp:%s", all_paths[0] ? "; " : "", remote_full);
-            } else {
-                fail_count++;
-                snprintf(err + strlen(err), sizeof(err) - strlen(err), "%sftp: %s",
-                         err[0] ? "; " : "", target_err);
-            }
-            snprintf(step_msg, sizeof(step_msg), "FTP backup %s (%d/%d)",
-                     ok ? "done" : "failed", target_done, target_total);
-            cloud_set_step(35 + (target_done * 60 / target_total), step_msg, remote_full);
-            notify("Garlic SaveMgr: %s", step_msg);
-        }
-
-        if (stage_path[0] && drive_queue_enabled) {
-            target_err[0] = 0;
-            target_done++;
-            int ok = cloud_queue_staged_zip(stage_path, remote_name, target_err, sizeof(target_err)) == 0;
-            if (ok) {
-                success_count++;
-                snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
-                         "%sdrive_queue:%s", all_paths[0] ? "; " : "", remote_name);
-            } else {
-                fail_count++;
-                snprintf(err + strlen(err), sizeof(err) - strlen(err), "%sdrive_queue: %s",
-                         err[0] ? "; " : "", target_err);
-            }
-            snprintf(step_msg, sizeof(step_msg), "Drive queue %s (%d/%d)",
-                     ok ? "done" : "failed", target_done, target_total);
-            cloud_set_step(35 + (target_done * 60 / target_total), step_msg, remote_name);
-            notify("Garlic SaveMgr: %s", step_msg);
-        }
-
-        final_success_count = success_count;
-        if (success_count > 0) {
-            ret = 0;
-            snprintf(remote_full, sizeof(remote_full), "%d/%d targets complete: %s",
-                     success_count, target_total, all_paths);
-            if (fail_count > 0)
-                logprintf("[GarlicMgr] Cloud backup partial failures: %s\n", err);
-        } else if (target_total > 0) {
-            ret = -1;
-            if (!err[0]) snprintf(err, sizeof(err), "All backup targets failed");
-        }
-        if (stage_path[0]) unlink(stage_path);
+    char target_path[MAX_PATH_LEN], stage_path[MAX_PATH_LEN];
+    char all_paths[1024] = {0}, target_err[256], step_msg[128];
+    int success_count = 0, fail_count = 0, target_done = 0;
+    int drive_queue_enabled = auto_job && cfg->targets.drive_enabled &&
+                              cfg->auto_backup.queue_for_browser_drive &&
+                              strcmp(cfg->drive.mode, "browser") == 0;
+    int target_total = !!cfg->targets.local.enabled + !!cfg->targets.usb.enabled +
+                       !!cfg->targets.ftp_enabled + !!drive_queue_enabled;
+    *attempted += target_total;
+    if (!target_total) {
+        snprintf(err, err_sz, "No backup targets are enabled");
+        return -1;
     }
 
-     if (path_copies) {
-         for (int i = 0; i < path_copy_count; i++) free(path_copies[i]);
-         free(path_copies);
-     }
-     if (zfiles)
-         cloud_free_title_files(names, allocs, nfiles, nallocs, zfiles);
-     free(iobuf);
+    cloud_set_step(progress, "Packaging backup ZIP", remote_full);
+    if (cloud_stage_zip_file(remote_name, files, nfiles, iobuf,
+                             stage_path, sizeof(stage_path), err, err_sz) < 0)
+        return -1;
 
-     if (ret == 0) {
-         logprintf("[GarlicMgr] Cloud upload complete: %s\n", remote_full);
-        if (final_target_count > 0)
-            notify("Garlic SaveMgr: backup %d/%d done", final_success_count, final_target_count);
-        else
-            notify("Garlic SaveMgr: cloud backup complete");
-         cloud_set_done(1, NULL, remote_full);
+    if (cfg->targets.local.enabled) {
+        target_err[0] = 0;
+        target_done++;
+        int ok = cloud_copy_staged_zip_target(stage_path, cfg->targets.local.path,
+                                              target_title, target_user, remote_name,
+                                              target_path, sizeof(target_path),
+                                              target_err, sizeof(target_err)) == 0;
+        if (ok) {
+            success_count++;
+            snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
+                     "%slocal:%s", all_paths[0] ? "; " : "", target_path);
+            cloud_prune_backup_series(target_path, cfg->targets.keep_last);
+        } else {
+            fail_count++;
+            snprintf(err + strlen(err), err_sz - strlen(err), "%slocal: %s",
+                     err[0] ? "; " : "", target_err);
+        }
+        snprintf(step_msg, sizeof(step_msg), "Local backup %s (%d/%d)",
+                 ok ? "done" : "failed", target_done, target_total);
+        cloud_set_step(progress + (target_done * span / target_total), step_msg,
+                       ok ? target_path : remote_full);
+        if (!auto_job) notify("Garlic SaveMgr: %s", step_msg);
+    }
+
+    if (cfg->targets.usb.enabled) {
+        target_err[0] = 0;
+        target_done++;
+        int ok = cloud_copy_staged_zip_target(stage_path, cfg->targets.usb.path,
+                                              target_title, target_user, remote_name,
+                                              target_path, sizeof(target_path),
+                                              target_err, sizeof(target_err)) == 0;
+        if (ok) {
+            success_count++;
+            snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
+                     "%susb:%s", all_paths[0] ? "; " : "", target_path);
+            cloud_prune_backup_series(target_path, cfg->targets.keep_last);
+        } else {
+            fail_count++;
+            snprintf(err + strlen(err), err_sz - strlen(err), "%susb: %s",
+                     err[0] ? "; " : "", target_err);
+        }
+        snprintf(step_msg, sizeof(step_msg), "USB backup %s (%d/%d)",
+                 ok ? "done" : "failed", target_done, target_total);
+        cloud_set_step(progress + (target_done * span / target_total), step_msg,
+                       ok ? target_path : remote_full);
+        if (!auto_job) notify("Garlic SaveMgr: %s", step_msg);
+    }
+
+    if (cfg->targets.ftp_enabled) {
+        target_err[0] = 0;
+        target_done++;
+        int ok = cloud_upload_zip_file(cfg, remote_dir, remote_name, stage_path,
+                                       iobuf, target_err, sizeof(target_err)) == 0;
+        if (ok) {
+            success_count++;
+            snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
+                     "%sftp:%s", all_paths[0] ? "; " : "", remote_full);
+        } else {
+            fail_count++;
+            snprintf(err + strlen(err), err_sz - strlen(err), "%sftp: %s",
+                     err[0] ? "; " : "", target_err);
+        }
+        snprintf(step_msg, sizeof(step_msg), "FTP backup %s (%d/%d)",
+                 ok ? "done" : "failed", target_done, target_total);
+        cloud_set_step(progress + (target_done * span / target_total), step_msg, remote_full);
+        if (!auto_job) notify("Garlic SaveMgr: %s", step_msg);
+    }
+
+    if (drive_queue_enabled) {
+        target_err[0] = 0;
+        target_done++;
+        int ok = cloud_queue_staged_zip(stage_path, remote_name, profile_folder,
+                                        target_err, sizeof(target_err)) == 0;
+        if (ok) {
+            success_count++;
+            snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
+                     "%sdrive_queue:%s", all_paths[0] ? "; " : "", remote_name);
+        } else {
+            fail_count++;
+            snprintf(err + strlen(err), err_sz - strlen(err), "%sdrive_queue: %s",
+                     err[0] ? "; " : "", target_err);
+        }
+        snprintf(step_msg, sizeof(step_msg), "Drive queue %s (%d/%d)",
+                 ok ? "done" : "failed", target_done, target_total);
+        cloud_set_step(progress + (target_done * span / target_total), step_msg, remote_name);
+        if (!auto_job) notify("Garlic SaveMgr: %s", step_msg);
+    }
+
+    unlink(stage_path);
+    *completed += success_count;
+    snprintf(result, result_sz, "%d/%d targets complete: %s",
+             success_count, target_total, all_paths);
+    if (fail_count)
+        logprintf("[GarlicMgr] Cloud backup partial failures: %s\n", err);
+    return success_count ? 0 : -1;
+ }
+
+ static void *cloud_upload_thread(void *arg) {
+     cloud_job_args_t *job = arg;
+     const char *title_id = job->is_title ? job->title_id : job->save.title_id;
+     char err[256] = {0}, result[1024] = {0};
+     cloud_config_t cfg;
+     backup_profile_t *profiles = NULL;
+     char *iobuf = NULL;
+     int count = 1, saved = 0, completed = 0, attempted = 0;
+
+     if (cloud_load_config(&cfg, err, sizeof(err)) < 0) goto done;
+     if (!cfg.enabled) {
+         snprintf(err, sizeof(err), "Cloud backup is disabled in config");
+         goto done;
+     }
+     if (!cloud_title_is_watched(&cfg, title_id)) {
+         snprintf(err, sizeof(err), "Title %s is not in watch_titles", title_id);
+         goto done;
+     }
+     iobuf = malloc(BUF_SIZE);
+     if (!iobuf) {
+         snprintf(err, sizeof(err), "Out of memory");
+         goto done;
+     }
+
+     if (job->auto_job) {
+         pthread_mutex_lock(&g_mtx);
+         scan_saves();
+         count = cloud_auto_profiles(title_id, &profiles);
+         pthread_mutex_unlock(&g_mtx);
+         if (count < 1) {
+             snprintf(err, sizeof(err), "%s", count < 0 ? "Out of memory" :
+                      "No system saves found for this title");
+             goto done;
+         }
+     }
+
+     char stamp[32];
+     cloud_timestamp(stamp, sizeof(stamp));
+     for (int p = 0; p < count; p++) {
+         const char *uid = profiles ? profiles[p].uid : NULL;
+         const char *folder = profiles && profiles[p].folder[0] ? profiles[p].folder : NULL;
+         const char *target_user = job->is_title ? (folder ? folder : "all") : job->save.user_id;
+         char archive_err[256] = {0}, filename[256];
+         zip_file_t single[2], *files = NULL;
+         char single_names[2][512], bin_path[MAX_PATH_LEN] = {0};
+         char **names = NULL, **allocs = NULL;
+         int nfiles = 0, nallocs = 0;
+
+         pthread_mutex_lock(&g_mtx);
+         if (p == 0 && g_mounted) unmount_save();
+         scan_saves();
+         if (job->is_title) {
+             cloud_collect_title_files(title_id, uid, &files, &names, &allocs,
+                                       &nfiles, &nallocs, archive_err, sizeof(archive_err));
+         } else {
+             for (int i = 0; i < g_save_count; i++) {
+                 const save_entry_t *save = &g_saves[i];
+                 if (save->is_usb || strcmp(save->path, job->save.path) ||
+                     strcmp(save->title_id, title_id)) continue;
+                 if (cloud_build_single_files(&job->save, single, single_names, bin_path, &nfiles) == 0)
+                     files = single;
+                 break;
+             }
+             if (!files) snprintf(archive_err, sizeof(archive_err), "Cannot read save file");
+         }
+         pthread_mutex_unlock(&g_mtx);
+
+         if (job->is_title) {
+             if (uid && uid[0])
+                 snprintf(filename, sizeof(filename), "%s_%s_%s_auto_enc.zip", stamp, title_id, uid);
+             else
+                 snprintf(filename, sizeof(filename), "%s_%s_all_enc.zip", stamp, title_id);
+         } else {
+             char safe_save[128];
+             snprintf(safe_save, sizeof(safe_save), "%s", job->save.save_name);
+             sanitize_filename(safe_save);
+             snprintf(filename, sizeof(filename), "%s_%s_%s_enc.zip", stamp, title_id, safe_save);
+         }
+         sanitize_filename(filename);
+
+         int progress = 10 + p * 90 / count;
+         int span = 10 + (p + 1) * 90 / count - progress;
+         if (files && cloud_publish_backup(&cfg, title_id, target_user, filename,
+                                          files, nfiles, iobuf, job->auto_job, folder, progress, span,
+                                          &completed, &attempted, result, sizeof(result),
+                                          archive_err, sizeof(archive_err)) == 0) {
+             saved++;
+         } else {
+             logprintf("[GarlicMgr] Backup failed for %s/%s: %s\n", title_id, target_user, archive_err);
+             if (!err[0])
+                 snprintf(err, sizeof(err), "%s/%s: %.190s", title_id, target_user, archive_err);
+         }
+         if (job->is_title) cloud_free_title_files(names, allocs, nfiles, nallocs, files);
+     }
+
+ done:
+     free(profiles);
+     free(iobuf);
+     if (count > 1)
+         snprintf(result, sizeof(result), "%d/%d archives saved, %d/%d targets complete",
+                  saved, count, completed, attempted);
+     if (saved > 0 && saved == count) {
+         logprintf("[GarlicMgr] Cloud upload complete: %s\n", result);
+         notify("Garlic SaveMgr: backup %d/%d done", completed, attempted);
+         cloud_set_done(1, NULL, result);
      } else {
          logprintf("[GarlicMgr] Cloud upload failed: %s\n", err);
-        if (final_target_count > 0)
-            notify("Garlic SaveMgr: backup %d/%d done", final_success_count, final_target_count);
-        else
-            notify("Garlic SaveMgr: cloud backup failed");
-         cloud_set_done(0, err[0] ? err : "Cloud upload failed", remote_full);
+         notify("Garlic SaveMgr: cloud backup failed");
+         cloud_set_done(0, err[0] ? err : "Cloud upload failed", result);
      }
      free(job);
      return NULL;
@@ -4892,6 +4972,23 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      return 1;
  }
 
+ static const char *cloud_queue_profile(const char *id, char folder[40]) {
+     folder[0] = 0;
+     const char *separator = strrchr(id, '@');
+     if (!separator) return NULL;
+     const char *encoded = separator + 1;
+     size_t len = strlen(encoded);
+     if (!len || len % 2 || len / 2 >= 40) return NULL;
+     for (size_t i = 0; i < len; i += 2) {
+         if (!isxdigit((unsigned char)encoded[i]) || !isxdigit((unsigned char)encoded[i + 1]))
+             return NULL;
+         char pair[3] = {encoded[i], encoded[i + 1], 0};
+         folder[i / 2] = (char)strtoul(pair, NULL, 16);
+     }
+     folder[len / 2] = 0;
+     return separator;
+ }
+
  static void cloud_send_queue(int sock) {
      DIR *d = opendir(CLOUD_QUEUE_DIR);
      char *json = malloc(64 * 1024);
@@ -4907,12 +5004,16 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              snprintf(path, sizeof(path), "%s/%s", CLOUD_QUEUE_DIR, ent->d_name);
              struct stat st;
              if (stat(path, &st) < 0) continue;
-             char id[256], escid[512];
+             char id[256], escid[512], escname[512], folder[40], profile[240];
              snprintf(id, sizeof(id), "%.*s", (int)(len - 4), ent->d_name);
              json_escape(id, escid, sizeof(escid));
+             const char *separator = cloud_queue_profile(id, folder);
+             json_escape(separator ? folder : "", profile, sizeof(profile));
+             if (separator) id[separator - id] = 0;
+             json_escape(id, escname, sizeof(escname));
              pos += snprintf(json + pos, 64 * 1024 - pos,
-                 "%s{\"id\":\"%s\",\"filename\":\"%s\",\"size\":%lld,\"mtime\":%lld}",
-                 first ? "" : ",", escid, escid, (long long)st.st_size, (long long)st.st_mtime);
+                 "%s{\"id\":\"%s\",\"filename\":\"%s\",\"profile_folder\":\"%s\",\"size\":%lld,\"mtime\":%lld}",
+                 first ? "" : ",", escid, escname, profile, (long long)st.st_size, (long long)st.st_mtime);
              first = 0;
          }
          closedir(d);
@@ -4931,6 +5032,10 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      if (stat(path, &st) < 0 || !S_ISREG(st.st_mode)) { http_json(sock, "{\"error\":\"Queue item not found\"}"); return; }
      int fd = open(path, O_RDONLY);
      if (fd < 0) { http_json(sock, "{\"error\":\"Cannot read queue item\"}"); return; }
+     char folder[40];
+     const char *separator = cloud_queue_profile(id, folder);
+     if (separator)
+         snprintf(filename, sizeof(filename), "%.*s.zip", (int)(separator - id), id);
      char hdr[1024];
      int hlen = snprintf(hdr, sizeof(hdr),
          "HTTP/1.1 200 OK\r\n"
@@ -5805,19 +5910,13 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              struct dirent *ue;
              while ((ue = readdir(home))) {
                  if (ue->d_name[0] == '.') continue;
-                 char upath[MAX_PATH_LEN];
-                 snprintf(upath, sizeof(upath), "/user/home/%s/username.dat", ue->d_name);
-                 char uname[17] = {0};
-                 int fd = open(upath, O_RDONLY);
-                 if (fd >= 0) {
-                     read(fd, uname, 16);
-                     uname[16] = 0;
-                     close(fd);
-                 }
-                 if (!uname[0]) snprintf(uname, sizeof(uname), "User %s", ue->d_name);
+                 char uname[17], escaped_name[104];
+                 if (read_local_username(ue->d_name, uname) < 0)
+                     snprintf(uname, sizeof(uname), "User %s", ue->d_name);
+                 json_escape(uname, escaped_name, sizeof(escaped_name));
                  if (!first) json[pos++] = ',';
                  pos += snprintf(json + pos, sizeof(json) - pos,
-                     "{\"id\":\"%s\",\"name\":\"%s\"}", ue->d_name, uname);
+                     "{\"id\":\"%s\",\"name\":\"%s\"}", ue->d_name, escaped_name);
                  first = 0;
              }
              closedir(home);

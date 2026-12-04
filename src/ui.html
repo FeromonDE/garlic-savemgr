@@ -1389,7 +1389,7 @@ async function renderSettings() {
       + '<input id="setTargetFtp" type="checkbox" ' + (ftpTarget.enabled || (!targets.ftp && cfg.provider === 'ftp') ? 'checked' : '') + ' style="accent-color:var(--ac);width:16px;height:16px"> FTP</label>'
       + '<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--tx);font-weight:700;margin-top:10px">'
       + '<input id="setTargetDrive" type="checkbox" ' + (driveTarget.enabled || (!targets.google_drive && cfg.provider === 'google_drive') ? 'checked' : '') + ' style="accent-color:var(--ac);width:16px;height:16px"> ' + t('settings.drive_browser', 'Google Drive browser upload') + '</label>'
-      + '<div style="font-size:11px;color:var(--dm);margin-top:6px">' + t('settings.destinations_help', 'Manual and auto title backups write one encrypted/restorable ZIP to every enabled destination. Drive uploads are handled by the browser queue.') + '</div>'
+      + '<div style="font-size:11px;color:var(--dm);margin-top:6px">' + t('settings.destinations_help', 'Automatic backups write a ZIP per console profile to every enabled destination. Drive uploads are handled by the browser queue.') + '</div>'
       + '</div>'
       + '<div id="driveSettings" style="margin-top:14px">'
       + '<div style="font-size:13px;font-weight:700;color:var(--tx);margin-bottom:8px">Google Drive</div>'
@@ -4538,12 +4538,46 @@ function xhrPutWithProgress(url, token, blob, onProgress) {
   });
 }
 
-async function uploadBlobToDrive(blob, filename, cfg) {
+async function driveBackupFolder(parent, name, token) {
+  const mimeType = 'application/vnd.google-apps.folder';
+  const quote = value => "'" + value.replaceAll('\\', '\\\\').replaceAll("'", "\\'") + "'";
+  const params = new URLSearchParams({
+    q: quote(parent) + ' in parents and name = ' + quote(name) + ' and mimeType = ' + quote(mimeType) + ' and trashed = false',
+    fields: 'nextPageToken,files(id)',
+    orderBy: 'createdTime',
+    supportsAllDrives: 'true',
+    includeItemsFromAllDrives: 'true'
+  });
+  const api = 'https://www.googleapis.com/drive/v3/files';
+  const auth = { Authorization: 'Bearer ' + token };
+  while (true) {
+    const r = await fetch(api + '?' + params, { headers: auth });
+    if (!r.ok) throw new Error('Drive folder lookup failed: HTTP ' + r.status);
+    const d = await r.json();
+    if (d.files?.length) return d.files[0].id;
+    if (!d.nextPageToken) break;
+    params.set('pageToken', d.nextPageToken);
+  }
+  const r = await fetch(api + '?supportsAllDrives=true&fields=id', {
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, mimeType, parents: [parent] })
+  });
+  if (!r.ok) throw new Error('Drive folder creation failed: HTTP ' + r.status);
+  const { id } = await r.json();
+  if (!id) throw new Error('Drive did not return a folder ID');
+  return id;
+}
+
+async function uploadBlobToDrive(blob, filename, cfg, profilePath = []) {
   const gd = cfg.google_drive || {};
   if (!gd.folder_id) throw new Error('Google Drive Folder ID is required');
   const token = await driveAccessToken(cfg);
-  const metadata = { name: filename, mimeType: 'application/zip' };
-  metadata.parents = [gd.folder_id];
+  let parent = gd.folder_id;
+  for (const component of profilePath) {
+    parent = await driveBackupFolder(parent, component, token);
+  }
+  const metadata = { name: filename, mimeType: 'application/zip', parents: [parent] };
   const init = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true', {
     method: 'POST',
     headers: {
@@ -4656,7 +4690,8 @@ async function drainDriveQueue(manual) {
   try {
     const cfg = await loadCloudConfigForAction();
     const gd = cfg.google_drive || {};
-    if (cfg.provider !== 'google_drive' || (gd.mode || 'browser') !== 'browser') return;
+    const driveTarget = cfg.backup_targets?.google_drive?.enabled ?? (cfg.provider === 'google_drive');
+    if (!driveTarget || (gd.mode || 'browser') !== 'browser') return;
     const queue = await loadDriveQueueStatus();
     if (!queue.length) {
       if (manual) log('No pending Google Drive backups');
@@ -4668,9 +4703,13 @@ async function drainDriveQueue(manual) {
       const filename = (item.filename || id) + '.zip';
       log('Uploading queued backup ' + filename + '...');
       const pr = await fetch('/api/cloud/queue_download?id=' + encodeURIComponent(id));
-      if (!pr.ok) throw new Error('Queue download failed: HTTP ' + pr.status);
+      if (!pr.ok || (pr.headers.get('Content-Type') || '').includes('application/json')) {
+        throw new Error('Queue download failed for ' + filename);
+      }
       const blob = await pr.blob();
-      const result = await uploadBlobToDrive(blob, filename, cfg);
+      const title = /^\d{8}-\d{6}_(.+)_[A-Fa-f0-9]+_auto_enc$/.exec(item.filename || '');
+      const profilePath = item.profile_folder && title ? [title[1], item.profile_folder] : [];
+      const result = await uploadBlobToDrive(blob, filename, cfg, profilePath);
       const done = await fetch('/api/cloud/queue_done?id=' + encodeURIComponent(id), { method: 'POST' });
       const dd = await done.json();
       if (dd.error) throw new Error(dd.error);

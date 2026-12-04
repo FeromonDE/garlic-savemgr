@@ -392,3 +392,83 @@ test('decrypted folder import passes SFO geometry into PFS creation', async ({ p
   expect(uploads).toEqual(['sce_sys/param.sfo', 'sce_sys/keystone', 'ue4savegame.dpx.sav']);
   await expect(page.locator('#log')).toContainText('Import complete: PPSA25642/AchievementsSaveData (new)');
 });
+
+test('automatic Drive backups use separate profile folders and reuse them', async ({ page }) => {
+  const title = 'PPSA01234';
+  const first = `20261204-143025_${title}_10000000_auto_enc`;
+  const second = `20261204-143025_${title}_10000001_auto_enc`;
+  const repeat = `20261204-144125_${title}_10000000_auto_enc`;
+  const legacy = `20261204-142000_${title}_all_enc`;
+  const filenames = [first, second, repeat, legacy];
+  const profiles = ['Player-One', 'Player_Two', 'Player-One', ''];
+  const ids = filenames.map((filename, i) => profiles[i] ? filename + '@' + Buffer.from(profiles[i]).toString('hex') : filename);
+  const acknowledged = [];
+  const folders = [];
+  const uploads = [];
+  const cors = {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type, Content-Range, X-Upload-Content-Type, X-Upload-Content-Length',
+    'Access-Control-Expose-Headers': 'Location',
+  };
+
+  await page.route('https://www.googleapis.com/**', async route => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const reply = (value, headers = {}) => route.fulfill({
+      contentType: 'application/json', headers: { ...cors, ...headers }, json: value,
+    });
+    if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
+    if (url.pathname === '/drive/v3/files' && req.method() === 'GET') {
+      const query = url.searchParams.get('q');
+      const [, parent, name] = /^'([^']+)' in parents and name = '([^']+)'/.exec(query);
+      return reply({ files: folders.filter(f => f.parents[0] === parent && f.name === name) });
+    }
+    if (url.pathname === '/drive/v3/files') {
+      const folder = { ...req.postDataJSON(), id: 'folder-' + (folders.length + 1) };
+      folders.push(folder);
+      return reply({ id: folder.id });
+    }
+    if (url.pathname === '/upload/drive/v3/files') {
+      uploads.push(req.postDataJSON());
+      return reply({}, { Location: 'https://www.googleapis.com/upload-session' });
+    }
+    return reply({ id: 'uploaded' });
+  });
+
+  await openApp(page, {
+    '/api/settings/cloud': route => json(route, { config: {
+      provider: 'ftp',
+      backup_targets: { google_drive: { enabled: true } },
+      google_drive: { mode: 'browser', folder_id: 'configured-folder' },
+    } }),
+    '/api/cloud/queue': route => json(route, { queue: ids.map((id, i) => ({
+      id, filename: filenames[i], profile_folder: profiles[i],
+    })) }),
+    '/api/cloud/queue_download': route => route.fulfill({
+      contentType: 'application/zip',
+      body: storedZip([['PPSA01234/sdimg_SAVE', Buffer.from([2, 0])]]),
+    }),
+    '/api/cloud/queue_done': (route, url) => {
+      acknowledged.push(url.searchParams.get('id'));
+      return json(route, { ok: true });
+    },
+  });
+  await page.evaluate(() => {
+    driveAccessToken = async () => 'test-token';
+    return drainDriveQueue(true);
+  });
+
+  expect(folders.map(f => [f.name, f.parents[0]])).toEqual([
+    [title, 'configured-folder'],
+    ['Player-One', 'folder-1'],
+    ['Player_Two', 'folder-1'],
+  ]);
+  expect(uploads.map(f => [f.name, f.parents[0]])).toEqual([
+    [first + '.zip', 'folder-2'],
+    [second + '.zip', 'folder-3'],
+    [repeat + '.zip', 'folder-2'],
+    [legacy + '.zip', 'configured-folder'],
+  ]);
+  expect(acknowledged).toEqual(ids);
+});
