@@ -67,6 +67,7 @@
 
  int sceUserServiceInitialize(void*);
  int sceUserServiceGetForegroundUser(int *user_id);
+ int sceKernelSetProcessName(const char *name);
  int sceSystemServiceGetAppIdOfRunningBigApp(void);
  void sceLncUtilGetAppTitleId(unsigned int app_id, char *title_id);
 
@@ -169,6 +170,8 @@
  static int g_mounted_idx = -1;
  static int g_mounted_usb_folder = 0;
  static char g_mounted_uid[16];
+ static char g_mounted_title[sizeof(((save_entry_t *)0)->title_id)];
+ static char g_mounted_save[sizeof(((save_entry_t *)0)->save_name)];
  static char g_mount_error[512] = {0};
  char g_local_copy[MAX_PATH_LEN] = {0};
  static uint8_t g_sealed_key[96] = {0};
@@ -1891,6 +1894,8 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          g_mounted = 1;
          g_mounted_idx = idx;
          snprintf(g_mounted_uid, sizeof(g_mounted_uid), "%s", s->user_id);
+         snprintf(g_mounted_title, sizeof(g_mounted_title), "%s", s->title_id);
+         snprintf(g_mounted_save, sizeof(g_mounted_save), "%s", s->save_name);
          return 0;
      }
      snprintf(g_mount_error, sizeof(g_mount_error),
@@ -1927,6 +1932,8 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      g_mounted_idx = -1;
      g_mounted_usb_folder = 0;
      g_mounted_uid[0] = 0;
+     g_mounted_title[0] = 0;
+     g_mounted_save[0] = 0;
      g_mounted_path[0] = 0;
      g_mount_point[0] = 0;
      g_local_copy[0] = 0;
@@ -3431,7 +3438,8 @@ static int backup_name_cmp_desc(const void *a, const void *b) {
     return strcmp(*(const char *const *)b, *(const char *const *)a);
 }
 
-static void cloud_prune_backup_series(const char *written_path, int keep_last) {
+static void cloud_prune_backup_series(const char *written_path, const char *legacy_name,
+                                      int keep_last) {
     if (keep_last <= 0 || !written_path || !written_path[0]) return;
     const char *slash = strrchr(written_path, '/');
     if (!slash) return;
@@ -3458,7 +3466,10 @@ static void cloud_prune_backup_series(const char *written_path, int keep_last) {
     while ((de = readdir(d)) != NULL) {
         const char *name = de->d_name;
         if (strlen(name) <= BACKUP_STAMP_LEN + 1 || !backup_name_has_stamp(name)) continue;
-        if (strcmp(name + BACKUP_STAMP_LEN + 1, new_rest) != 0) continue;
+        const char *rest = name + BACKUP_STAMP_LEN + 1;
+        if (strcmp(rest, new_rest) != 0 &&
+            (!legacy_name || strcmp(rest, legacy_name + BACKUP_STAMP_LEN + 1) != 0))
+            continue;
         if (strcmp(name, new_name) == 0) continue;
         char path[MAX_PATH_LEN];
         struct stat st;
@@ -3497,7 +3508,7 @@ static int cloud_queue_staged_zip(const char *stage_path, const char *filename,
     mkdir(CLOUD_QUEUE_DIR, 0777);
     char path[MAX_PATH_LEN];
     if (profile_folder) {
-        /* Keep the display name out of the flat queue ID and HTTP attachment name. */
+        /* Store the nickname separately from the stable queue ID. */
         static const char hex[] = "0123456789abcdef";
         char encoded[80];
         size_t used = 0;
@@ -4105,13 +4116,24 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
  static void cloud_profile_folder(const char *title, const char *uid, char folder[40]) {
      backup_profile_t *profiles = NULL;
      int count = cloud_auto_profiles(title, &profiles);
-     snprintf(folder, 40, "User~%s", uid);
+     folder[0] = 0;
      for (int i = 0; i < count; i++) {
          if (strcmp(profiles[i].uid, uid)) continue;
          snprintf(folder, 40, "%s", profiles[i].folder);
          break;
      }
      free(profiles);
+     if (!folder[0]) {
+         backup_profile_folder(uid, folder);
+         if (!folder[0]) snprintf(folder, 40, "User~%s", uid);
+     }
+ }
+
+ static void backup_archive_name(char *out, size_t size, const char *stamp, const char *title,
+                                 const char *profile, const char *suffix) {
+     snprintf(out, size, "%s%s%s%s%s_%s.zip", stamp ? stamp : "", stamp ? "_" : "",
+              title, profile[0] ? "_" : "", profile, suffix);
+     sanitize_filename(out);
  }
 
  static void manual_usb_title_dir(char *out, size_t out_sz, int usb, const char *title, const char *uid,
@@ -4144,13 +4166,11 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          snprintf(err, err_sz, "Cannot read save file");
          return -1;
      }
-     char stamp[32], safe_save[128];
+     char stamp[32], suffix[132];
      cloud_timestamp(stamp, sizeof(stamp));
-     snprintf(safe_save, sizeof(safe_save), "%s", s->save_name);
-     sanitize_filename(safe_save);
-     snprintf(filename, filename_sz, "%s_%s_%s_%s_enc.zip", stamp, s->title_id, s->user_id, safe_save);
-     sanitize_filename(filename);
+     snprintf(suffix, sizeof(suffix), "%.127s_enc", s->save_name);
      cloud_profile_folder(s->title_id, s->user_id, folder);
+     backup_archive_name(filename, filename_sz, stamp, s->title_id, folder, suffix);
      return cloud_zip_files_to_memory(files, nfiles, iobuf, out, err, err_sz);
  }
 
@@ -4168,9 +4188,8 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      }
      char stamp[32];
      cloud_timestamp(stamp, sizeof(stamp));
-     snprintf(filename, filename_sz, "%s_%s_%s_all_enc.zip", stamp, title_id, uid);
-     sanitize_filename(filename);
      cloud_profile_folder(title_id, uid, folder);
+     backup_archive_name(filename, filename_sz, stamp, title_id, folder, "all_enc");
      int ret = cloud_zip_files_to_memory(zfiles, nfiles, iobuf, out, err, err_sz);
      cloud_free_title_files(names, allocs, nfiles, nallocs, zfiles);
      return ret;
@@ -4178,7 +4197,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
 
  /* Stage once and publish the same ZIP to each enabled destination. */
  static int cloud_publish_backup(const cloud_config_t *cfg, const char *target_title,
-                             const char *target_user, const char *remote_name,
+                             const char *target_user, const char *remote_name, const char *legacy_name,
                              const zip_file_t *files, int nfiles, char *iobuf,
                              int auto_job, const char *profile_folder, int progress, int span,
                              int *completed, int *attempted,
@@ -4217,7 +4236,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
             success_count++;
             snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
                      "%slocal:%s", all_paths[0] ? "; " : "", target_path);
-            cloud_prune_backup_series(target_path, cfg->targets.keep_last);
+            cloud_prune_backup_series(target_path, legacy_name, cfg->targets.keep_last);
         } else {
             fail_count++;
             snprintf(err + strlen(err), err_sz - strlen(err), "%slocal: %s",
@@ -4241,7 +4260,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
             success_count++;
             snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
                      "%susb:%s", all_paths[0] ? "; " : "", target_path);
-            cloud_prune_backup_series(target_path, cfg->targets.keep_last);
+            cloud_prune_backup_series(target_path, legacy_name, cfg->targets.keep_last);
         } else {
             fail_count++;
             snprintf(err + strlen(err), err_sz - strlen(err), "%susb: %s",
@@ -4277,7 +4296,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
     if (drive_queue_enabled) {
         target_err[0] = 0;
         target_done++;
-        int ok = cloud_queue_staged_zip(stage_path, remote_name, profile_folder,
+        int ok = cloud_queue_staged_zip(stage_path, legacy_name, profile_folder,
                                         target_err, sizeof(target_err)) == 0;
         if (ok) {
             success_count++;
@@ -4346,7 +4365,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          char manual_folder[40];
          const char *folder = profiles ? profiles[p].folder : manual_folder;
          const char *target_user = uid[0] ? folder : "all";
-         char archive_err[256] = {0}, filename[256];
+         char archive_err[256] = {0}, filename[256], legacy_name[256];
          zip_file_t single[2], *files = NULL;
          char single_names[2][512], bin_path[MAX_PATH_LEN] = {0};
          char **names = NULL, **allocs = NULL;
@@ -4376,23 +4395,17 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          }
          pthread_mutex_unlock(&g_mtx);
 
-         if (job->is_title) {
-             if (uid[0])
-                 snprintf(filename, sizeof(filename), "%s_%s_%s_%s_enc.zip", stamp,
-                          title_id, uid, job->auto_job ? "auto" : "all");
-             else
-                 snprintf(filename, sizeof(filename), "%s_%s_all_enc.zip", stamp, title_id);
-         } else {
-             char safe_save[128];
-             snprintf(safe_save, sizeof(safe_save), "%s", job->save.save_name);
-             sanitize_filename(safe_save);
-             snprintf(filename, sizeof(filename), "%s_%s_%s_%s_enc.zip", stamp, title_id, uid, safe_save);
-         }
-         sanitize_filename(filename);
+         char suffix[132];
+         if (job->is_title)
+             snprintf(suffix, sizeof(suffix), "%s", uid[0] && job->auto_job ? "auto_enc" : "all_enc");
+         else
+             snprintf(suffix, sizeof(suffix), "%.127s_enc", job->save.save_name);
+         backup_archive_name(filename, sizeof(filename), stamp, title_id, uid[0] ? folder : "", suffix);
+         backup_archive_name(legacy_name, sizeof(legacy_name), stamp, title_id, uid, suffix);
 
          int progress = 10 + p * 90 / count;
          int span = 10 + (p + 1) * 90 / count - progress;
-         if (files && cloud_publish_backup(&cfg, title_id, target_user, filename,
+         if (files && cloud_publish_backup(&cfg, title_id, target_user, filename, legacy_name,
                                           files, nfiles, iobuf, job->auto_job, uid[0] ? folder : NULL, progress, span,
                                           &completed, &attempted, result, sizeof(result),
                                           archive_err, sizeof(archive_err)) == 0) {
@@ -4927,9 +4940,43 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      http_json(sock, "{\"ok\":true}");
  }
 
+ /* All profile archive names are shorter than 300 bytes. */
+ static void zip_disposition(const char *filename, char out[1248]) {
+     char ascii[300], utf8[900];
+     static const char hex[] = "0123456789ABCDEF";
+     size_t len = strnlen(filename, sizeof(ascii) - 1);
+     for (size_t i = 0; i < len; i++) {
+         unsigned char c = (unsigned char)filename[i];
+         ascii[i] = c >= 32 && c < 127 ? (char)c : '_';
+         utf8[3 * i] = '%';
+         utf8[3 * i + 1] = hex[c >> 4];
+         utf8[3 * i + 2] = hex[c & 15];
+     }
+     ascii[len] = utf8[3 * len] = 0;
+     sanitize_filename(ascii);
+     snprintf(out, 1248, "Content-Disposition: attachment; filename=\"%s\"; filename*=UTF-8''%s\r\n",
+              ascii, utf8);
+ }
+
+ static void send_profile_zip_headers(int sock, const char *filename, const char *uid) {
+     char hdr[1600], disposition[1248];
+     zip_disposition(filename, disposition);
+     int hlen = snprintf(hdr, sizeof(hdr),
+         "HTTP/1.1 200 OK\r\n"
+         "Content-Type: application/zip\r\n"
+         "%s"
+         "Access-Control-Allow-Origin: *\r\n"
+         "Access-Control-Expose-Headers: Content-Disposition, X-Garlic-Profile-Id\r\n"
+         "X-Garlic-Profile-Id: %s\r\n"
+         "Cache-Control: no-store\r\n"
+         "Connection: close\r\n\r\n", disposition, uid);
+     send_all_fd(sock, hdr, (size_t)hlen);
+ }
+
  static void cloud_send_package_response(int sock, const char *filename, const char *folder,
                                          const char *uid, const mem_buf_t *pkg) {
-     char hdr[1024], encoded[120];
+     char hdr[1800], disposition[1248], encoded[120];
+     zip_disposition(filename, disposition);
      size_t used = 0;
      for (const unsigned char *p = (const unsigned char *)folder; *p; p++)
          used += snprintf(encoded + used, sizeof(encoded) - used, "%%%02X", *p);
@@ -4937,7 +4984,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      int hlen = snprintf(hdr, sizeof(hdr),
          "HTTP/1.1 200 OK\r\n"
          "Content-Type: application/zip\r\n"
-         "Content-Disposition: attachment; filename=\"%s\"\r\n"
+         "%s"
          "Content-Length: %zu\r\n"
          "Access-Control-Allow-Origin: *\r\n"
          "Access-Control-Expose-Headers: Content-Disposition, X-Garlic-Profile, X-Garlic-Profile-Id\r\n"
@@ -4945,8 +4992,8 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          "X-Garlic-Profile-Id: %s\r\n"
          "Cache-Control: no-store\r\n"
          "Connection: close\r\n\r\n",
-         filename, pkg->len, encoded, uid);
-     send(sock, hdr, hlen, 0);
+         disposition, pkg->len, encoded, uid);
+     send_all_fd(sock, hdr, (size_t)hlen);
      send_all_fd(sock, pkg->data, pkg->len);
  }
 
@@ -5111,6 +5158,30 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      return separator;
  }
 
+ static void cloud_queue_display(const char *id, char filename[300], char folder[40], char title[32]) {
+     const char *separator = cloud_queue_profile(id, folder);
+     snprintf(filename, 300, "%.*s", (int)(separator ? separator - id : strlen(id)), id);
+     title[0] = 0;
+     size_t len = strlen(filename);
+     const char suffix[] = "_auto_enc";
+     if (!separator || !folder[0] || len <= BACKUP_STAMP_LEN + sizeof(suffix) ||
+         !backup_name_has_stamp(filename) || strcmp(filename + len - sizeof(suffix) + 1, suffix))
+         return;
+     char *end = filename + len - sizeof(suffix) + 1;
+     const char *start = filename + BACKUP_STAMP_LEN + 1;
+     const char *uid = end;
+     while (uid > start && uid[-1] != '_') uid--;
+     if (uid <= start + 1 || uid == end || end - uid > 8 ||
+         strspn(uid, "0123456789abcdefABCDEF") != (size_t)(end - uid) ||
+         uid - start > 32)
+         return;
+     snprintf(title, 32, "%.*s", (int)(uid - start - 1), start);
+     char stamp[BACKUP_STAMP_LEN + 1];
+     snprintf(stamp, sizeof(stamp), "%.*s", BACKUP_STAMP_LEN, filename);
+     backup_archive_name(filename, 300, stamp, title, folder, "auto_enc");
+     filename[strlen(filename) - 4] = 0; /* The queue API returns names without .zip. */
+ }
+
  static void cloud_send_queue(int sock) {
      DIR *d = opendir(CLOUD_QUEUE_DIR);
      char *json = malloc(64 * 1024);
@@ -5126,16 +5197,17 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              snprintf(path, sizeof(path), "%s/%s", CLOUD_QUEUE_DIR, ent->d_name);
              struct stat st;
              if (stat(path, &st) < 0) continue;
-             char id[256], escid[512], escname[512], folder[40], profile[240];
+             char id[256], filename[300], title[32], esctitle[192];
+             char escid[512], escname[512], folder[40], profile[240];
              snprintf(id, sizeof(id), "%.*s", (int)(len - 4), ent->d_name);
              json_escape(id, escid, sizeof(escid));
-             const char *separator = cloud_queue_profile(id, folder);
-             json_escape(separator ? folder : "", profile, sizeof(profile));
-             if (separator) id[separator - id] = 0;
-             json_escape(id, escname, sizeof(escname));
+             cloud_queue_display(id, filename, folder, title);
+             json_escape(title, esctitle, sizeof(esctitle));
+             json_escape(folder, profile, sizeof(profile));
+             json_escape(filename, escname, sizeof(escname));
              pos += snprintf(json + pos, 64 * 1024 - pos,
-                 "%s{\"id\":\"%s\",\"filename\":\"%s\",\"profile_folder\":\"%s\",\"size\":%lld,\"mtime\":%lld}",
-                 first ? "" : ",", escid, escname, profile, (long long)st.st_size, (long long)st.st_mtime);
+                 "%s{\"id\":\"%s\",\"filename\":\"%s\",\"profile_folder\":\"%s\",\"title_id\":\"%s\",\"size\":%lld,\"mtime\":%lld}",
+                 first ? "" : ",", escid, escname, profile, esctitle, (long long)st.st_size, (long long)st.st_mtime);
              first = 0;
          }
          closedir(d);
@@ -5154,21 +5226,21 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      if (stat(path, &st) < 0 || !S_ISREG(st.st_mode)) { http_json(sock, "{\"error\":\"Queue item not found\"}"); return; }
      int fd = open(path, O_RDONLY);
      if (fd < 0) { http_json(sock, "{\"error\":\"Cannot read queue item\"}"); return; }
-     char folder[40];
-     const char *separator = cloud_queue_profile(id, folder);
-     if (separator)
-         snprintf(filename, sizeof(filename), "%.*s.zip", (int)(separator - id), id);
-     char hdr[1024];
+     char folder[40], title[32], attachment[304], disposition[1248];
+     cloud_queue_display(id, filename, folder, title);
+     snprintf(attachment, sizeof(attachment), "%s.zip", filename);
+     zip_disposition(attachment, disposition);
+     char hdr[1600];
      int hlen = snprintf(hdr, sizeof(hdr),
          "HTTP/1.1 200 OK\r\n"
          "Content-Type: application/zip\r\n"
-         "Content-Disposition: attachment; filename=\"%s\"\r\n"
+         "%s"
          "Content-Length: %lld\r\n"
          "Access-Control-Allow-Origin: *\r\n"
          "Access-Control-Expose-Headers: Content-Disposition\r\n"
          "Connection: close\r\n\r\n",
-         filename, (long long)st.st_size);
-     send(sock, hdr, hlen, 0);
+         disposition, (long long)st.st_size);
+     send_all_fd(sock, hdr, (size_t)hlen);
      char *buf = malloc(BUF_SIZE);
      if (buf) {
          ssize_t nr;
@@ -6184,6 +6256,8 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          } else {
              request_id(url, "uid", g_mounted_uid, sizeof(g_mounted_uid));
          }
+         snprintf(g_mounted_title, sizeof(g_mounted_title), "%s", g_saves[idx].title_id);
+         snprintf(g_mounted_save, sizeof(g_mounted_save), "%s", g_saves[idx].save_name);
 
          /* Parse param.sfo properly using key-value parser */
          char acct_id[20] = {0};
@@ -6518,8 +6592,10 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              char bin_path[MAX_PATH_LEN];
              snprintf(bin_path, sizeof(bin_path), "%s%s.bin", dir, savename);
 
-             char zip_name[512];
-             snprintf(zip_name, sizeof(zip_name), "%s_%s.zip", s->title_id, savename);
+             char zip_name[256], folder[40], suffix[132];
+             cloud_profile_folder(s->title_id, uid, folder);
+             snprintf(suffix, sizeof(suffix), "%.127s_enc", savename);
+             backup_archive_name(zip_name, sizeof(zip_name), NULL, s->title_id, folder, suffix);
              char key_name[256];
              snprintf(key_name, sizeof(key_name), "%s.bin", savename);
 
@@ -6530,18 +6606,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              /* Check if .bin exists; if not, just send 1 file */
              int nfiles = (stat(bin_path, &st) == 0) ? 2 : 1;
 
-             char hdr[512];
-             int hlen = snprintf(hdr, sizeof(hdr),
-                 "HTTP/1.1 200 OK\r\n"
-                 "Content-Type: application/zip\r\n"
-                 "Content-Disposition: attachment; filename=\"%s\"\r\n"
-                 "Access-Control-Allow-Origin: *\r\n"
-                 "Access-Control-Expose-Headers: Content-Disposition, X-Garlic-Profile-Id\r\n"
-                 "X-Garlic-Profile-Id: %s\r\n"
-                 "Cache-Control: no-store\r\n"
-                 "Connection: close\r\n"
-                 "\r\n", zip_name, uid);
-             send(sock, hdr, hlen, 0);
+             send_profile_zip_headers(sock, zip_name, uid);
              zip_send_files(sock, zfiles, nfiles, iobuf);
          } else {
              /* PS5: stream raw image */
@@ -6596,17 +6661,13 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              }
              if (meta_len > 0) export_metadata = metadata;
          }
-         char hdr[512];
-         int hlen = snprintf(hdr, sizeof(hdr),
-             "HTTP/1.1 200 OK\r\n"
-             "Content-Type: application/zip\r\n"
-             "Access-Control-Allow-Origin: *\r\n"
-             "Access-Control-Expose-Headers: X-Garlic-Profile-Id\r\n"
-             "X-Garlic-Profile-Id: %s\r\n"
-             "Cache-Control: no-store\r\n"
-             "Connection: close\r\n"
-             "\r\n", g_mounted_uid);
-         send(sock, hdr, hlen, 0);
+         char zip_name[256] = "save.zip", folder[40] = {0}, suffix[132];
+         if (g_mounted_uid[0]) cloud_profile_folder(g_mounted_title, g_mounted_uid, folder);
+         if (g_mounted_title[0]) {
+             snprintf(suffix, sizeof(suffix), "%.127s_dec", g_mounted_save);
+             backup_archive_name(zip_name, sizeof(zip_name), NULL, g_mounted_title, folder, suffix);
+         }
+         send_profile_zip_headers(sock, zip_name, g_mounted_uid);
          zip_send(sock, g_mount_point, export_metadata, g_encrypted_name);
          return;
      }
@@ -9477,19 +9538,10 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              return;
          }
 
-         char zip_name[128];
-         snprintf(zip_name, sizeof(zip_name), "%s_%s_saves.zip", tid, uid);
-         char hdr[512];
-         int hlen = snprintf(hdr, sizeof(hdr),
-             "HTTP/1.1 200 OK\r\n"
-             "Content-Type: application/zip\r\n"
-             "Content-Disposition: attachment; filename=\"%s\"\r\n"
-             "Access-Control-Allow-Origin: *\r\n"
-             "Access-Control-Expose-Headers: Content-Disposition, X-Garlic-Profile-Id\r\n"
-             "X-Garlic-Profile-Id: %s\r\n"
-             "Cache-Control: no-store\r\n"
-             "Connection: close\r\n\r\n", zip_name, uid);
-         send(sock, hdr, hlen, 0);
+         char zip_name[128], folder[40];
+         cloud_profile_folder(tid, uid, folder);
+         backup_archive_name(zip_name, sizeof(zip_name), NULL, tid, folder, "saves");
+         send_profile_zip_headers(sock, zip_name, uid);
          zip_send_files(sock, files, nfiles, iobuf);
          cloud_free_title_files(names, allocs, nfiles, nallocs, files);
          return;
@@ -9702,19 +9754,10 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          free(indices);
 
          /* Stream the combined zip */
-         char zip_name[128];
-         snprintf(zip_name, sizeof(zip_name), "%s_%s_saves_dec.zip", tid, uid);
-         char hdr[512];
-         int hlen = snprintf(hdr, sizeof(hdr),
-             "HTTP/1.1 200 OK\r\n"
-             "Content-Type: application/zip\r\n"
-             "Content-Disposition: attachment; filename=\"%s\"\r\n"
-             "Access-Control-Allow-Origin: *\r\n"
-             "Access-Control-Expose-Headers: Content-Disposition, X-Garlic-Profile-Id\r\n"
-             "X-Garlic-Profile-Id: %s\r\n"
-             "Cache-Control: no-store\r\n"
-             "Connection: close\r\n\r\n", zip_name, uid);
-         send(sock, hdr, hlen, 0);
+         char zip_name[128], folder[40];
+         cloud_profile_folder(tid, uid, folder);
+         backup_archive_name(zip_name, sizeof(zip_name), NULL, tid, folder, "saves_dec");
+         send_profile_zip_headers(sock, zip_name, uid);
 
          uint32_t offset = 0;
          for (int i = 0; i < total; i++) {
@@ -9992,6 +10035,9 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
 
      sceUserServiceInitialize(0);
      kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
+     int name_status = sceKernelSetProcessName("Garlic Save Manager");
+     if (name_status != 0)
+         logprintf("[GarlicMgr] Cannot set process name: 0x%x\n", (unsigned)name_status);
      signal(SIGPIPE, SIG_IGN);
      signal(SIGHUP, SIG_IGN);
      signal(SIGTERM, SIG_IGN);

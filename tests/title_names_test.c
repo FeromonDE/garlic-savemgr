@@ -50,6 +50,7 @@ int main(void) {
     garlic_title_names_t *names = garlic_title_names_open(root);
     assert(names);
     assert(!strcmp(garlic_title_name(names, "PPSA02225"), "Ghost of Tsushima: Director's Cut"));
+    assert(!strcmp(garlic_title_name(names, "PPSA11386"), "007 First Light"));
     assert(!strcmp(garlic_title_name(names, "PPSA13198"), "Stellar Blade"));
     assert(!strcmp(garlic_title_name(names, "PPSA28180"), "Days Gone Remastered"));
     assert(!strcmp(garlic_title_name(names, "PPSA22222"), "Disc game"));

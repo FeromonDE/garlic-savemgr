@@ -396,13 +396,17 @@ test('decrypted folder import passes SFO geometry into PFS creation', async ({ p
 
 test('Drive backups use separate profile folders and reuse them', async ({ page }) => {
   const title = 'PPSA01234';
-  const first = `20261204-143025_${title}_10000000_auto_enc`;
-  const second = `20261204-143025_${title}_10000001_auto_enc`;
-  const repeat = `20261204-144125_${title}_10000000_auto_enc`;
+  const first = `20261204-143025_${title}_Игрок.One_auto_enc`;
+  const second = `20261204-143025_${title}_Player_Two_auto_enc`;
+  const repeat = `20261204-144125_${title}_Игрок.One_auto_enc`;
   const legacy = `20261204-142000_${title}_all_enc`;
   const filenames = [first, second, repeat, legacy];
-  const profiles = ['Player-One', 'Player_Two', 'Player-One', ''];
-  const ids = filenames.map((filename, i) => profiles[i] ? filename + '@' + Buffer.from(profiles[i]).toString('hex') : filename);
+  const profiles = ['Игрок.One', 'Player_Two', 'Игрок.One', ''];
+  const queueIds = ['10000000', '10000001', '10000000'];
+  const ids = filenames.map((filename, i) => profiles[i]
+    ? filename.replace(profiles[i], queueIds[i]) + '@' + Buffer.from(profiles[i]).toString('hex')
+    : filename);
+  const manualName = `${title}_Игрок.One_all_enc.zip`;
   let manualProfile = '';
   const acknowledged = [];
   const folders = [];
@@ -447,13 +451,14 @@ test('Drive backups use separate profile folders and reuse them', async ({ page 
     '/api/cloud/package_title': route => route.fulfill({
       contentType: 'application/zip',
       headers: manualProfile ? {
-        'X-Garlic-Profile': '%50%6C%61%79%65%72%2D%4F%6E%65',
+        'X-Garlic-Profile': encodeURIComponent(profiles[0]),
         'X-Garlic-Profile-Id': manualProfile,
+        'Content-Disposition': `attachment; filename="manual.zip"; filename*=UTF-8''${encodeURIComponent(manualName)}`,
       } : {},
       body: storedZip([['PPSA01234/sdimg_SAVE', Buffer.from([2, 0])]]),
     }),
     '/api/cloud/queue': route => json(route, { queue: ids.map((id, i) => ({
-      id, filename: filenames[i], profile_folder: profiles[i],
+      id, filename: filenames[i], profile_folder: profiles[i], title_id: profiles[i] ? title : '',
     })) }),
     '/api/cloud/queue_download': route => route.fulfill({
       contentType: 'application/zip',
@@ -479,7 +484,7 @@ test('Drive backups use separate profile folders and reuse them', async ({ page 
 
   expect(folders.map(f => [f.name, f.parents[0]])).toEqual([
     [title, 'configured-folder'],
-    ['Player-One', 'folder-1'],
+    ['Игрок.One', 'folder-1'],
     ['Player_Two', 'folder-1'],
   ]);
   expect(uploads.map(f => [f.name, f.parents[0]])).toEqual([
@@ -487,7 +492,7 @@ test('Drive backups use separate profile folders and reuse them', async ({ page 
     [second + '.zip', 'folder-3'],
     [repeat + '.zip', 'folder-2'],
     [legacy + '.zip', 'configured-folder'],
-    ['manual.zip', 'folder-2'],
+    [manualName, 'folder-2'],
   ]);
   expect(acknowledged).toEqual(ids);
 });

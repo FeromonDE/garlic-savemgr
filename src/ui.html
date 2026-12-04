@@ -4497,7 +4497,8 @@ async function dlZip() {
     const r = await fetchProfileArchive('/api/download' + profileQuery({}), curUid);
     const b = await r.blob();
     const s = si >= 0 ? S[si] : null;
-    dl(b, s ? (s.title_id + '_' + s.save_name + '.zip') : 'save.zip');
+    const fallback = s ? (s.title_id + '_' + s.save_name + '.zip') : 'save.zip';
+    dl(b, filenameFromDisposition(r.headers.get('Content-Disposition'), fallback));
     log('Downloaded ' + fmtB(b.size), 'ok');
   } catch (e) {
     log('Error: ' + e.message, 'err');
@@ -4518,7 +4519,7 @@ async function dlBin() {
     const r = await fetchProfileArchive('/api/download_raw' + profileQuery({ idx: si }), curUid);
     const b = await r.blob();
     const fname = isPS4 ? (s.title_id + '_' + s.save_name + '_enc.zip') : (s.title_id + '_' + s.save_name);
-    dl(b, fname);
+    dl(b, isPS4 ? filenameFromDisposition(r.headers.get('Content-Disposition'), fname) : fname);
     log('Downloaded ' + fmtB(b.size), 'ok');
     si = -1; renderL(); renderTB(); renderCt();
   } catch (e) {
@@ -4565,7 +4566,11 @@ function startCloudPoll() {
 }
 
 function filenameFromDisposition(h, fallback) {
-  const m = h && h.match(/filename="([^"]+)"/);
+  const utf8 = h && h.match(/(?:^|;)\s*filename\*=UTF-8'[^']*'([^;\s]+)/i);
+  if (utf8) {
+    try { return decodeURIComponent(utf8[1]); } catch {}
+  }
+  const m = h && h.match(/(?:^|;)\s*filename="([^"]+)"/i);
   return m ? m[1] : fallback;
 }
 
@@ -4778,8 +4783,8 @@ async function drainDriveQueue(manual) {
         throw new Error('Queue download failed for ' + filename);
       }
       const blob = await pr.blob();
-      const title = /^\d{8}-\d{6}_(.+)_[A-Fa-f0-9]+_auto_enc$/.exec(item.filename || '');
-      const profilePath = item.profile_folder && title ? [title[1], item.profile_folder] : [];
+      const titleId = item.title_id ?? /^\d{8}-\d{6}_(.+)_[A-Fa-f0-9]+_auto_enc$/.exec(item.filename || '')?.[1];
+      const profilePath = item.profile_folder && titleId ? [titleId, item.profile_folder] : [];
       const result = await uploadBlobToDrive(blob, filename, cfg, profilePath);
       const done = await fetch('/api/cloud/queue_done?id=' + encodeURIComponent(id), { method: 'POST' });
       const dd = await done.json();
@@ -4948,7 +4953,7 @@ async function bulkExportTitle(titleId, decrypted, uid = curUid) {
   log((decrypted ? 'Exporting all decrypted saves for ' : 'Exporting all saves for ') + titleId + '...');
   const r = await fetchProfileArchive(apiUrl + profileQuery({ id: titleId }, uid), uid);
   const b = await r.blob();
-  const fallback = titleId + '_' + uid + (decrypted ? '_saves_dec.zip' : '_saves.zip');
+  const fallback = titleId + (decrypted ? '_saves_dec.zip' : '_saves.zip');
   const fn = filenameFromDisposition(r.headers.get('Content-Disposition'), fallback);
   dl(b, fn);
   log('Downloaded ' + titleId + ' (' + fmtB(b.size) + ')', 'ok');

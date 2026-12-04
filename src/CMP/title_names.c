@@ -177,6 +177,7 @@ static void resolve_title(garlic_title_names_t *names, title_name_entry_t *entry
     /* Offline fallback for these verified editions when the application metadata is absent. */
     static const char *const known[][2] = {
         {"PPSA02225", "Ghost of Tsushima: Director's Cut"},
+        {"PPSA11386", "007 First Light"},
         {"PPSA13198", "Stellar Blade"},
         {"PPSA28180", "Days Gone Remastered"},
     };
