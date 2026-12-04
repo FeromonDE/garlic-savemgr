@@ -1,5 +1,5 @@
 PS5_PAYLOAD_SDK ?= /opt/ps5-payload-sdk
-VERSION ?= 2.0.2
+VERSION ?= 2.0.4
 
 PS5_CC := $(PS5_PAYLOAD_SDK)/bin/prospero-clang
 PS5_INCDIR := $(PS5_PAYLOAD_SDK)/target/include
@@ -33,7 +33,7 @@ src/sqlite3.o: src/sqlite3.c
 src/miniz_tinfl.o: src/miniz_tinfl.c
 	$(PS5_CC) -O2 -D_BSD_SOURCE -std=gnu11 -Isrc -I$(PS5_INCDIR) -w -c -o $@ $<
 
-garlic-savemgr.elf: src/main.c src/sfo_account.h src/ui.h src/sqlite3.o src/miniz_tinfl.o $(CMP_SRCS)
+garlic-savemgr.elf: src/main.c src/sfo_account.h src/CMP/title_names.h src/ui.h src/sqlite3.o src/miniz_tinfl.o $(CMP_SRCS)
 	$(PS5_CC) $(CFLAGS) $(LDFLAGS) -o $@ src/main.c src/miniz_tinfl.o src/sqlite3.o $(CMP_SRCS) $(LIBS)
 
 clean:

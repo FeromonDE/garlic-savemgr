@@ -46,6 +46,7 @@
  #include "CMP/transfer_control.h"
  #include "CMP/pfs_diagnostics.h"
  #include "CMP/instance_control.h"
+ #include "CMP/title_names.h"
 #ifndef GARLIC_VERSION
 #define GARLIC_VERSION "unversioned"
 #endif
@@ -181,59 +182,6 @@
  static char *g_ed_buf = NULL;        /* file contents in memory */
  static size_t g_ed_size = 0;         /* buffer size */
  static int   g_ed_dirty = 0;        /* has unsaved edits */
-
- /* ── Title name lookup from app.db ──────────────────────────────── */
- typedef struct {
-     char title_id[32];
-     char title_name[256];
- } title_entry_t;
-
- static title_entry_t *g_titles = NULL;
- static int g_title_count = 0;
- static int g_title_cap = 0;
-
- static void load_app_db(void) {
-     const char *db_path = "/system_data/priv/mms/app.db";
-     sqlite3 *db = NULL;
-     if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
-         printf("[GarlicMgr] Cannot open app.db: %s\n", sqlite3_errmsg(db));
-         if (db) sqlite3_close(db);
-         return;
-     }
-     sqlite3_stmt *stmt = NULL;
-     const char *sql = "SELECT titleId, titleName FROM tbl_contentinfo WHERE titleName IS NOT NULL";
-     if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
-         printf("[GarlicMgr] SQL error: %s\n", sqlite3_errmsg(db));
-         sqlite3_close(db);
-         return;
-     }
-     while (sqlite3_step(stmt) == SQLITE_ROW) {
-         const char *tid = (const char *)sqlite3_column_text(stmt, 0);
-         const char *tname = (const char *)sqlite3_column_text(stmt, 1);
-         if (!tid || !tname) continue;
-         if (g_title_count >= g_title_cap) {
-             int newcap = g_title_cap ? g_title_cap * 2 : 64;
-             title_entry_t *p = realloc(g_titles, newcap * sizeof(title_entry_t));
-             if (!p) break;
-             g_titles = p;
-             g_title_cap = newcap;
-         }
-         title_entry_t *t = &g_titles[g_title_count++];
-         strncpy(t->title_id, tid, sizeof(t->title_id) - 1);
-         strncpy(t->title_name, tname, sizeof(t->title_name) - 1);
-     }
-     sqlite3_finalize(stmt);
-     sqlite3_close(db);
-     printf("[GarlicMgr] Loaded %d title names from app.db\n", g_title_count);
- }
-
- static const char *lookup_title(const char *title_id) {
-     for (int i = 0; i < g_title_count; i++) {
-         if (strcmp(g_titles[i].title_id, title_id) == 0)
-             return g_titles[i].title_name;
-     }
-     return NULL;
- }
 
  /* Read the nickname already stored for the console profile. */
  static int read_local_username(const char *uid, char username[17]) {
@@ -3196,7 +3144,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      size_t cap;
  } mem_buf_t;
 
- static int mem_zip_write(void *ctx, const void *buf, size_t len) {
+ static int mem_buf_write(void *ctx, const void *buf, size_t len) {
      mem_buf_t *m = (mem_buf_t *)ctx;
      if (m->len + len > m->cap) {
          size_t newcap = m->cap ? m->cap * 2 : 1024 * 1024;
@@ -3830,7 +3778,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
                                       mem_buf_t *out, char *err, size_t err_sz) {
      memset(out, 0, sizeof(*out));
      zip_sink_t sink;
-     sink.write = mem_zip_write;
+     sink.write = mem_buf_write;
      sink.ctx = out;
      sink.bytes = 0;
      if (zip_write_files(&sink, files, nfiles, iobuf) < 0) {
@@ -6135,51 +6083,35 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      /* GET /api/saves */
      if (strcmp(method, "GET") == 0 && strcmp(url, "/api/saves") == 0) {
          scan_saves();
-         int need = snprintf(NULL, 0, "{\"saves\":[");
-         for (int i = 0; i < g_save_count; i++) {
-             if (i > 0) need++;
-             const char *tname = lookup_title(g_saves[i].title_id);
-             const char *stype = g_saves[i].is_ps4 ? "ps4" : "ps5";
-             /* Count escaped title_name length */
-             int tname_esc_len = 0;
-             if (tname) {
-                 for (const char *c = tname; *c; c++)
-                     tname_esc_len += (*c == '"' || *c == '\\' || *c < 0x20) ? 2 : 1;
-             }
-             need += snprintf(NULL, 0,
-                 "{\"title_id\":\"%s\",\"save_name\":\"%s\",\"path\":\"%s\",\"dir\":\"%s\",\"title_name\":\"\",\"type\":\"%s\",\"backup\":%s,\"usb\":%s,\"uid\":\"%s\"}",
-                 g_saves[i].title_id, g_saves[i].save_name, g_saves[i].path, g_saves[i].dir_name,
-                 stype, g_saves[i].is_backup ? "true" : "false", g_saves[i].is_usb ? "true" : "false",
-                 g_saves[i].user_id);
-             need += tname_esc_len;
+         garlic_title_names_t *titles = garlic_title_names_open("");
+         mem_buf_t json = {0};
+         static const char prefix[] = "{\"saves\":[";
+         int ok = mem_buf_write(&json, prefix, sizeof(prefix) - 1) == 0;
+         for (int i = 0; ok && i < g_save_count; i++) {
+             const save_entry_t *save = &g_saves[i];
+             char tid[64], name[512], path[2048], dir[512], title[512], uid[32];
+             json_escape(save->title_id, tid, sizeof(tid));
+             json_escape(save->save_name, name, sizeof(name));
+             json_escape(save->path, path, sizeof(path));
+             json_escape(save->dir_name, dir, sizeof(dir));
+             json_escape(garlic_title_name(titles, save->title_id), title, sizeof(title));
+             json_escape(save->user_id, uid, sizeof(uid));
+
+             char row[4096];
+             int len = snprintf(row, sizeof(row),
+                 "%s{\"title_id\":\"%s\",\"save_name\":\"%s\",\"path\":\"%s\",\"dir\":\"%s\","
+                 "\"title_name\":\"%s\",\"type\":\"%s\",\"backup\":%s,\"usb\":%s,\"uid\":\"%s\"}",
+                 i ? "," : "", tid, name, path, dir, title, save->is_ps4 ? "ps4" : "ps5",
+                 save->is_backup ? "true" : "false", save->is_usb ? "true" : "false", uid);
+             ok = len >= 0 && (size_t)len < sizeof(row) &&
+                  mem_buf_write(&json, row, (size_t)len) == 0;
          }
-         need += snprintf(NULL, 0, "]}");
-         char *json = malloc(need + 1);
-         if (!json) { http_json(sock, "{\"error\":\"Out of memory\"}"); return; }
-         int pos = snprintf(json, need + 1, "{\"saves\":[");
-         for (int i = 0; i < g_save_count; i++) {
-             if (i > 0) json[pos++] = ',';
-             const char *tname = lookup_title(g_saves[i].title_id);
-             const char *stype = g_saves[i].is_ps4 ? "ps4" : "ps5";
-             /* Escape title_name for JSON */
-             char esc_tname[512] = {0};
-             if (tname) {
-                 int tp = 0;
-                 for (const char *c = tname; *c && tp < (int)sizeof(esc_tname) - 2; c++) {
-                     if (*c == '"' || *c == '\\') { esc_tname[tp++] = '\\'; esc_tname[tp++] = *c; }
-                     else if (*c >= 0x20) { esc_tname[tp++] = *c; }
-                 }
-                 esc_tname[tp] = 0;
-             }
-             pos += snprintf(json + pos, need + 1 - pos,
-                 "{\"title_id\":\"%s\",\"save_name\":\"%s\",\"path\":\"%s\",\"dir\":\"%s\",\"title_name\":\"%s\",\"type\":\"%s\",\"backup\":%s,\"usb\":%s,\"uid\":\"%s\"}",
-                 g_saves[i].title_id, g_saves[i].save_name, g_saves[i].path, g_saves[i].dir_name,
-                 esc_tname, stype, g_saves[i].is_backup ? "true" : "false", g_saves[i].is_usb ? "true" : "false",
-                 g_saves[i].user_id);
-         }
-         snprintf(json + pos, need + 1 - pos, "]}");
-         http_json(sock, json);
-         free(json);
+         if (ok && mem_buf_write(&json, "]}", sizeof("]}")) == 0)
+             http_json(sock, (char *)json.data);
+         else
+             http_json(sock, "{\"error\":\"Could not build the save list\"}");
+         free(json.data);
+         garlic_title_names_close(titles);
          return;
      }
 
@@ -10016,7 +9948,6 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          garlic_lifecycle_release_instance();return 1;
      }
      init_crc();
-     load_app_db();
 
      /* Try to load sceFsCreatePprPfsSaveDataImage via dlsym */
      void *vsh = dlopen("libSceFsInternalForVsh.sprx", RTLD_LAZY);
