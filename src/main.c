@@ -10035,7 +10035,8 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
 
      sceUserServiceInitialize(0);
      kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
-     int name_status = sceKernelSetProcessName("Garlic Save Manager");
+     /* Payload Manager recognizes standalone payloads by their .elf process name. */
+     int name_status = sceKernelSetProcessName("garlic-savemgr.elf");
      if (name_status != 0)
          logprintf("[GarlicMgr] Cannot set process name: 0x%x\n", (unsigned)name_status);
      signal(SIGPIPE, SIG_IGN);
