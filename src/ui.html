@@ -2,7 +2,7 @@
 <html>
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <title>GarlicMgr</title>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box }
@@ -17,7 +17,7 @@
     body {
       font-family: -apple-system, system-ui, sans-serif;
       background: radial-gradient(ellipse at 10% 40%, #0c1424, var(--bg) 65%);
-      color: var(--tx); height: 100vh;
+      color: var(--tx); height: 100vh; height: 100dvh;
       display: flex; flex-direction: column; overflow: hidden;
     }
 
@@ -67,16 +67,6 @@
     .import-detail .online-badge { margin: 10px 4px }
     .import-result-actions { display: flex; justify-content: center; flex-wrap: wrap; gap: 10px; margin-top: 24px }
     .import-result-actions .bbtn { margin: 0 }
-    @media (max-width: 768px) {
-      .online-page { padding: 16px }
-      .online-card-header { padding: 14px; gap: 12px; flex-wrap: wrap }
-      .online-icon { width: 72px; height: 54px }
-      .online-game strong { font-size: 13px }
-      .online-save-count { margin-left: auto }
-      .online-save { flex-wrap: wrap; padding: 16px 14px; gap: 10px }
-      .online-actions { width: 100%; padding-left: 38px; flex-wrap: wrap }
-    }
-
     /* ── Nav ─────────────────────────────────────────── */
     nav {
       height: 48px; background: var(--s1);
@@ -110,6 +100,7 @@
     }
 
     .spacer { flex: 1 }
+    .app-version { font-size: 10px; color: #ffeb3b; margin-left: 4px }
 
     .shut {
       background: none; border: 1px solid var(--er); color: var(--er);
@@ -135,6 +126,7 @@
       border-bottom: 1px solid var(--bd); flex-shrink: 0;
     }
     .desk-shdr { display: flex; align-items: center; gap: 0 }
+    .platform-group { display: flex }
 
     /* ── Platform tabs ────────────────────────────────── */
     .ptab {
@@ -193,8 +185,10 @@
       margin: 0 8px 0 0; accent-color: var(--ac); width: 14px; height: 14px;
       vertical-align: middle; flex-shrink: 0;
     }
+    .bulk-check { display: flex; align-items: center; flex-shrink: 0; cursor: pointer }
     .sv .sv-row { display: flex; align-items: flex-start; }
     .sv .sv-body { flex: 1; min-width: 0 }
+    .bulk-placeholder { width: 22px; flex-shrink: 0 }
 
     /* ── Right panel ─────────────────────────────────── */
     .right { flex: 1; display: flex; flex-direction: column; overflow: hidden }
@@ -204,6 +198,7 @@
       border-bottom: 1px solid var(--bd); background: var(--s1);
       flex-shrink: 0; min-height: 40px;
     }
+    .save-details { display: contents }
 
     .btn {
       background: var(--ac); color: #fff; border: none;
@@ -253,6 +248,7 @@
     .fi { padding: 6px 16px; font-size: 14px; color: var(--tx); display: flex; align-items: center }
     .fi.dir { color: var(--ac2); font-weight: 600; cursor: pointer }
     .fi .sz { color: var(--dm); font-size: 12px; margin-left: auto }
+    .dir-dots, .title-dots { background: transparent; border: 0; font-family: inherit }
     .dir-dots {
       color: var(--dm); font-size: 18px;
       cursor: pointer; padding: 0 4px; margin-left: 6px;
@@ -466,71 +462,7 @@
       font-family: 'SF Mono', Consolas, monospace;
     }
 
-    /* ── Hamburger button (mobile only) ─────────────── */
-    .hamburger {
-      display: none; background: none; border: 1px solid var(--bd);
-      color: var(--tx); padding: 6px 8px; border-radius: 6px;
-      cursor: pointer; font-size: 18px; line-height: 1;
-    }
-
-    /* ── Mobile menu overlay ────────────────────────── */
-    .mob-menu {
-      display: none; position: fixed; top: 48px; left: 0; right: 0;
-      background: var(--s1); border-bottom: 1px solid var(--bd);
-      z-index: 50; flex-direction: column; padding: 8px 0;
-      box-shadow: 0 8px 24px rgba(0,0,0,.5);
-    }
-    .mob-menu.open { display: flex }
-    .mob-menu .tab {
-      border-radius: 0; padding: 12px 20px; text-align: left;
-      font-size: 13px; border: none;
-    }
-    .mob-menu .tab.active { border-radius: 0 }
-    .mob-menu .shut {
-      margin: 8px 16px; text-align: center;
-    }
-
-    /* ── Drawer toggle (mobile browse) ──────────────── */
-    .drawer-toggle {
-      display: none; padding: 10px 16px; background: var(--s1);
-      border-bottom: 1px solid var(--bd); cursor: pointer;
-      font-size: 11px; font-weight: 700; color: var(--dm);
-      text-transform: uppercase; letter-spacing: 1px;
-      flex-shrink: 0;
-    }
-    .drawer-toggle:hover { color: var(--tx) }
-
-    /* ── Mobile ─────────────────────────────────────── */
-    @media (max-width: 768px) {
-      .hamburger { display: block }
-      nav .tab, nav .shut { display: none }
-
-      .main { flex-direction: column }
-      .main .left {
-        width: 100%; min-width: 0; border-right: none;
-        border-bottom: 1px solid var(--bd);
-        max-height: 50vh; flex-shrink: 0;
-      }
-      .main .left.collapsed .svs { display: none }
-      .main .left.collapsed { max-height: none }
-      .main.full .left { display: none }
-
-      .drawer-toggle { display: block }
-      .desk-shdr { display: none !important }
-
-      .desk-btn { display: none !important }
-      .mob-opts { display: inline-block !important }
-      .tb { gap: 6px; padding: 8px 10px }
-      .tb .btn { font-size: 10px; padding: 5px 10px }
-      .tb img { width: 60px !important; height: 34px !important }
-
-      .drop { padding: 24px 20px; max-width: 100%; width: 95% }
-
-      .logw { height: 100px }
-
-      .fi { font-size: 12px; padding: 6px 10px }
-      .dir-dots { opacity: .5 }
-    }
+    .mobile-nav, .mob-menu, .mobile-back, .mobile-bulk, .mobile-log { display: none }
 
     /* ── User selector ────────────────────────────────── */
     .user-sel {
@@ -552,11 +484,181 @@
       box-shadow: 0 8px 24px rgba(0,0,0,.5);
     }
     .user-dd.open { display: block }
-    .user-dd div {
+    .user-dd button {
+      display: block; width: 100%; text-align: left; border: 0; background: transparent; color: inherit;
       padding: 8px 12px; font-size: 11px; cursor: pointer; transition: background .1s;
     }
-    .user-dd div:hover { background: var(--gl) }
-    .user-dd div.active { color: var(--ac); font-weight: 700 }
+    .user-dd button:hover { background: var(--gl) }
+    .user-dd button.active { color: var(--ac2); font-weight: 700 }
+    :focus-visible { outline: 2px solid var(--ac2); outline-offset: -2px }
+
+    @media (max-width: 930px) {
+      :root { --dm: #93a2ba; --mobile-nav-height: 56px; --mobile-bottom: env(safe-area-inset-bottom, 0px) }
+      nav {
+        height: auto; min-height: calc(58px + env(safe-area-inset-top, 0px));
+        padding: env(safe-area-inset-top, 0px) max(14px, env(safe-area-inset-right, 0px)) 0 max(14px, env(safe-area-inset-left, 0px));
+        gap: 8px;
+      }
+      nav .tab, nav .shut, nav .spacer { display: none }
+      .logo { margin: 0; font-size: 13px; letter-spacing: 1.5px; flex-shrink: 0 }
+      .app-version { order: 1; margin: 0; color: var(--dm); white-space: nowrap }
+      .user-sel { order: 2; margin: 0 0 0 auto; min-width: 0; max-width: 48% }
+      .user-btn { max-width: 100%; min-height: 44px; padding: 8px 12px; font-size: 13px; border-radius: 10px }
+      #curuser { overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+      .user-dd {
+        left: auto; right: 0; width: max-content; max-width: calc(100vw - 28px);
+        max-height: 55vh; overflow-y: auto;
+      }
+      .user-dd button { min-height: 44px; font-size: 14px; overflow-wrap: anywhere }
+
+      .mobile-nav {
+        display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 6px; min-height: calc(var(--mobile-nav-height) + var(--mobile-bottom)); flex-shrink: 0;
+        padding: 6px max(10px, env(safe-area-inset-right, 0px)) calc(6px + var(--mobile-bottom)) max(10px, env(safe-area-inset-left, 0px));
+        background: var(--s1); border-top: 1px solid var(--bd);
+        position: relative; z-index: 60;
+      }
+      .mobile-nav .tab, .mob-menu .tab {
+        min-height: 44px; padding: 6px; border-radius: 9px;
+        font-size: 13px; text-transform: none; letter-spacing: 0; color: var(--tx);
+      }
+      .mobile-nav .tab.active, .mobile-nav .tab[aria-expanded="true"], .mob-menu .tab.active {
+        background: #182b4b; border-color: #356aaa; color: #b6dcff; box-shadow: none;
+      }
+      .mob-menu.open {
+        display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
+        position: fixed; bottom: calc(var(--mobile-nav-height) + var(--mobile-bottom) + 8px);
+        inset-inline: max(10px, env(safe-area-inset-left, 0px)) max(10px, env(safe-area-inset-right, 0px));
+        max-height: 60dvh; overflow: auto; z-index: 60; padding: 10px;
+        background: var(--s1); border: 1px solid #29334c; border-radius: 14px;
+        box-shadow: 0 12px 35px rgba(0,0,0,.55);
+      }
+      .mob-menu .tab { background: #111a2b; border-color: var(--bd) }
+      .mob-menu .shut { grid-column: 1 / -1; min-height: 44px; border-radius: 9px }
+
+      .main { flex-direction: column; min-height: 0; padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px) }
+      .main .left { flex: 1; width: 100%; min-width: 0; min-height: 0; border: none; background: transparent }
+      .main:not(.full):not(.save-detail) .right, .main.save-detail .left { display: none }
+      .main .right { min-height: 0; min-width: 0 }
+      .desk-shdr {
+        display: flex; padding: 12px 14px; gap: 8px; flex-wrap: wrap; background: var(--s1);
+        color: var(--tx); text-transform: none; font-size: 17px; letter-spacing: 0;
+      }
+      .ptab { min-height: 44px; padding: 4px 11px; color: var(--dm) }
+      .mobile-bulk, .mobile-back {
+        display: inline-flex; align-items: center; justify-content: center;
+        min-height: 44px; padding: 6px 10px; border: 1px solid #29334c; border-radius: 9px;
+        color: var(--tx); background: #131d30; font: 600 13px system-ui; cursor: pointer;
+      }
+      .mobile-back { margin-right: auto; }
+      .mobile-back:disabled { opacity: .45; cursor: default }
+      .mobile-bulk[aria-expanded="true"] { border-color: #4988cc; color: #b6dcff }
+      .left:not(.bulk-open) .bulk-bar, .left:not(.bulk-open) .bulk-check, .left:not(.bulk-open) .bulk-placeholder { display: none }
+      .bulk-bar { padding: 10px 14px; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px }
+      .bulk-bar .bulk-btn { min-height: 44px; grid-column: span 2; font-size: 11px; text-transform: none; letter-spacing: 0 }
+      .bulk-bar .bulk-all, .bulk-bar .bulk-count { grid-column: span 3; min-height: 32px; align-content: center }
+      .bulk-bar .bulk-count { text-align: right }
+      .bulk-bar .bulk-all input, .sv .bulk-cb { width: 20px; height: 20px }
+      .sv .bulk-check, .sv .bulk-placeholder { width: 44px; min-height: 44px }
+      .sv .bulk-check { justify-content: center; margin-left: -6px }
+      .sv .bulk-cb { margin: 0 }
+      .bulk-bar .bulk-spacer { display: none }
+      #bulkAllProfiles, #bulkDumpAll { grid-column: span 3 }
+
+      .svs { padding: 12px 14px; overscroll-behavior: contain }
+      .sv { margin-bottom: 8px; min-height: 64px; padding: 8px 10px; background: #11182a; border: 1px solid #242e46; border-radius: 11px }
+      .sv.sel { border-color: #346ba6; background: #122443 }
+      .sv .sv-row { align-items: center }
+      .sv .tid { font-size: 14px; line-height: 1.35; overflow-wrap: anywhere }
+      .sv .sn { font-size: 12px }
+      .sv-body { position: relative; padding-right: 43px }
+      .title-dots, .dir-dots { min-width: 44px; min-height: 44px; margin: 0; opacity: 1; color: var(--dm) }
+      .title-dots { position: absolute; right: -6px; top: 50%; transform: translateY(-50%) }
+      .badge { float: none; margin: 0 5px 0 0; vertical-align: middle }
+      .badge-usb { margin-left: 8px }
+      .empty { color: var(--dm); font-size: 14px; padding: 24px 12px }
+
+      .desk-btn { display: none !important }
+      .mob-opts { display: block; margin-left: auto }
+      .tb { gap: 8px; padding: 10px 14px; min-height: 0 }
+      .tb:empty { display: none }
+      .tb .save-details { display: flex; flex: 0 0 100%; min-width: 0; align-items: center; gap: 10px; order: 1 }
+      .tb .save-meta { overflow-wrap: anywhere }
+      .tb .save-details img { width: 64px !important; height: 40px !important; flex-shrink: 0 }
+      .tb .btn, .btn, .bbtn, .modal .btns button { min-height: 44px; font-size: 12px; text-transform: none; letter-spacing: 0; border-radius: 10px }
+      .ctx-menu, .opts-menu {
+        position: fixed; top: auto; bottom: calc(var(--mobile-nav-height) + var(--mobile-bottom) + 8px);
+        inset-inline: max(10px, env(safe-area-inset-left, 0px)) max(10px, env(safe-area-inset-right, 0px));
+        max-height: 65dvh; overflow: auto; min-width: 0; padding: 6px;
+        border-color: #29334c; border-radius: 14px; box-shadow: 0 12px 35px rgba(0,0,0,.6);
+      }
+      .ctx-menu div, .opts-menu div { min-height: 44px; display: flex; align-items: center; font-size: 14px; white-space: normal }
+      .opts-menu .ctx-del { color: var(--er) }
+
+      .ct { min-height: 0; overflow-x: hidden; overscroll-behavior: contain }
+      .ct.ctr { justify-content: flex-start; padding: 14px }
+      .ct.ctr > .drop { margin-inline: auto; }
+      .ct.ctr > .drop:only-child { margin-block: auto; }
+      .drop, .import-stage .drop {
+        width: 100%; max-width: 520px; padding: 18px; flex-shrink: 0;
+        border-radius: 14px; overflow-wrap: anywhere;
+      }
+      .drop .dlbl, .import-detail { font-size: 14px }
+      .drop .bbtn { margin-inline: 0 !important }
+      .fi { min-height: 48px; padding: 4px 12px; font-size: 14px; gap: 6px }
+      .file-name { min-width: 0; overflow-wrap: anywhere }
+      .fi .sz { white-space: nowrap }
+      .fi .dir-dots { margin-left: auto; flex-shrink: 0 }
+      .fi .dir-dots + .sz { margin-left: 0 }
+      .dh { display: none }
+      .editor-bar { flex-wrap: wrap; padding: 8px 12px; }
+      .editor-bar .ebtn { min-height: 44px; }
+      .hex-wrap { overscroll-behavior: contain; }
+      .sfo-panel { padding: 12px; }
+
+      .online-page { padding: 14px }
+      .online-heading { flex-wrap: wrap }
+      .online-card-header { padding: 12px; gap: 10px }
+      .online-icon { width: 64px; height: 48px }
+      .online-save { flex-wrap: wrap; padding: 12px; gap: 10px }
+      .online-actions { width: 100%; flex-wrap: wrap }
+      .online-actions button { min-width: min(112px, 100%); white-space: normal }
+      .ct input:not([type="checkbox"]):not(.hex-edit-input), .ct select, .settings-page textarea, .modal input:not([type="checkbox"]), .modal select {
+        max-width: 100%; min-height: 44px; font-size: 16px !important;
+      }
+      .text-wrap textarea, .text-wrap pre { font-size: 16px }
+      .settings-page { padding: 14px !important }
+      .settings-page label:has(input[type="checkbox"]) { min-height: 44px }
+      .settings-page input[type="checkbox"] { flex-shrink: 0; min-width: 20px; min-height: 20px }
+      .settings-page .btn { flex: 1 1 140px }
+      .modal, .dialog-backdrop > div {
+        max-width: calc(100vw - 24px) !important; max-height: calc(100dvh - 24px); overflow: auto;
+      }
+      .modal .btns { flex-wrap: wrap; }
+
+      .logw { height: auto; }
+      .logw > .shdr { display: none; }
+      .mobile-log {
+        display: flex; width: 100%; min-height: 44px; align-items: center; gap: 10px;
+        text-align: left; color: var(--tx); background: transparent; border: 0; padding: 6px 14px;
+        font: 600 12px system-ui; cursor: pointer;
+      }
+      .mobile-log .log-preview {
+        flex: 1; min-width: 0; font-weight: 400; color: var(--dm);
+        overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+      }
+      .mobile-log .log-preview.err { color: #ff92a4 }
+      .mobile-log .log-preview.ok { color: #6de8a7 }
+      .mobile-log .log-preview.warn { color: #f1c96a }
+      .logw:not(.log-open) .log { display: none }
+      .logw .log { height: 110px; height: min(156px, 27dvh); flex: auto; overflow-wrap: anywhere; }
+    }
+    @media (min-width: 560px) and (max-width: 930px) {
+      .bulk-bar { grid-template-columns: repeat(8, minmax(0, 1fr)) }
+      .bulk-bar .bulk-btn, .bulk-bar .bulk-all, .bulk-bar .bulk-count, #bulkDumpAll { grid-column: span 1 }
+      #bulkAllProfiles { grid-column: span 2 }
+      .bulk-bar .bulk-count { text-align: left }
+    }
   </style>
 </head>
 <body>
@@ -565,7 +667,7 @@
 <nav>
   <span class="logo">GARLICMGR</span>
   <div class="user-sel" id="usersel">
-    <button class="user-btn" onclick="toggleUserDD()"><span id="curuser" data-i18n="common.loading">Loading...</span> <span class="arrow">&#9662;</span></button>
+    <button class="user-btn" id="userButton" aria-controls="userdd" aria-expanded="false" onclick="toggleUserDD()"><span id="curuser" data-i18n="common.loading">Loading...</span> <span class="arrow" aria-hidden="true">&#9662;</span></button>
     <div class="user-dd" id="userdd"></div>
   </div>
   <button class="tab active" data-tab="browse" data-i18n="nav.browse" onclick="switchTab('browse')">Browse</button>
@@ -573,32 +675,30 @@
   <button class="tab" data-tab="encrypt" data-i18n="nav.encrypt" onclick="switchTab('encrypt')">Encrypt</button>
   <button class="tab" data-tab="resign" data-i18n="nav.resign" onclick="switchTab('resign')">Resign</button>
   <button class="tab" data-tab="import" data-i18n="nav.import" onclick="switchTab('import')">Import</button>
-  <button class="tab" data-tab="online" onclick="switchTab('online')">Online Saves</button>
+  <button class="tab" data-tab="online" data-i18n="nav.online" onclick="switchTab('online')">Online Saves</button>
   <button class="tab" data-tab="settings" data-i18n="nav.settings" onclick="switchTab('settings')">Settings</button>
   <span class="spacer"></span>
   <button class="shut" data-i18n="nav.kill" onclick="shutdown()">Kill GarlicMgr</button>
-  <span style="font-size:10px;color:#ffeb3b;margin-left:4px">__VERSION__</span>
-  <button class="hamburger" onclick="toggleMenu()">&#9776;</button>
+  <span class="app-version">__VERSION__</span>
 </nav>
 <div class="mob-menu" id="mobmenu">
-  <button class="tab active" data-tab="browse" data-i18n="nav.browse" onclick="switchTab('browse')">Browse</button>
+  <button class="tab" data-tab="online" data-i18n="nav.online" onclick="switchTab('online')">Online Saves</button>
   <button class="tab" data-tab="decrypt" data-i18n="nav.decrypt" onclick="switchTab('decrypt')">Decrypt</button>
   <button class="tab" data-tab="encrypt" data-i18n="nav.encrypt" onclick="switchTab('encrypt')">Encrypt</button>
   <button class="tab" data-tab="resign" data-i18n="nav.resign" onclick="switchTab('resign')">Resign</button>
-  <button class="tab" data-tab="import" data-i18n="nav.import" onclick="switchTab('import')">Import</button>
-  <button class="tab" data-tab="online" onclick="switchTab('online')">Online Saves</button>
-  <button class="tab" data-tab="settings" data-i18n="nav.settings" onclick="switchTab('settings')">Settings</button>
   <button class="shut" data-i18n="nav.kill" onclick="shutdown()">Kill GarlicMgr</button>
-  <span style="font-size:10px;color:#ffeb3b">__VERSION__</span>
 </div>
 
 <!-- ── Main layout ─────────────────────────────────── -->
 <div class="main" id="mn">
   <div class="left" id="drawer">
     <div class="shdr desk-shdr">
-      <span style="margin-right:auto" data-i18n="layout.saves">Saves</span>
-      <button class="ptab active" id="ptab5" onclick="setPlatform('ps5')">PS5</button>
-      <button class="ptab" id="ptab4" onclick="setPlatform('ps4')">PS4</button>
+      <span id="saveListTitle" tabindex="-1" style="margin-right:auto" data-i18n="layout.saves">Saves</span>
+      <div class="platform-group">
+        <button class="ptab active" id="ptab5" aria-pressed="true" onclick="setPlatform('ps5')">PS5</button>
+        <button class="ptab" id="ptab4" aria-pressed="false" onclick="setPlatform('ps4')">PS4</button>
+      </div>
+      <button class="mobile-bulk" id="mobileBulkButton" aria-controls="bulkBar" aria-expanded="false" data-i18n="bulk.actions" onclick="toggleBulkActions()">Backup</button>
     </div>
     <div class="bulk-bar" id="bulkBar">
       <label class="bulk-all"><input type="checkbox" id="bulkSelectAll" onchange="onBulkSelectAll(this.checked)"> <span data-i18n="bulk.all">All</span></label>
@@ -606,11 +706,10 @@
       <button class="bulk-btn" data-i18n="bulk.decrypted" onclick="bulkQueue('dec')" id="bulkDec" disabled>Decrypted</button>
       <button class="bulk-btn" data-i18n="bulk.encrypted" onclick="bulkQueue('enc')" id="bulkEnc" disabled>Encrypted</button>
       <button class="bulk-btn grn" data-i18n="bulk.cloud" onclick="bulkQueue('cloud')" id="bulkCloud" disabled>Cloud</button>
-      <span style="flex:1"></span>
+      <span class="bulk-spacer" style="flex:1"></span>
       <button class="bulk-btn" data-i18n="bulk.all_profiles" onclick="openProfileBackupDialog()" id="bulkAllProfiles">Back Up All Profiles</button>
       <button class="bulk-btn" style="background:rgba(255,160,0,.25);color:#fa0" onclick="showDumpAllUsbModal()" id="bulkDumpAll">Dump All USB</button>
     </div>
-    <div class="drawer-toggle" onclick="toggleDrawer()" id="dtog"></div>
     <div class="svs" id="svs"><div class="empty" data-i18n="common.loading">Loading...</div></div>
   </div>
   <div class="right">
@@ -636,7 +735,18 @@
 <!-- ── Log panel ───────────────────────────────────── -->
 <div class="logw">
   <div class="shdr" data-i18n="layout.terminal">Terminal</div>
+  <button class="mobile-log" id="mobileLogButton" aria-controls="log" aria-expanded="false" onclick="toggleMobileLog()">
+    <span data-i18n="layout.terminal">Terminal</span>
+    <span class="log-preview" id="mobileLogPreview"></span>
+    <span class="log-arrow" aria-hidden="true">▴</span>
+  </button>
   <div class="log" id="log"></div>
+</div>
+<div class="mobile-nav" role="navigation" aria-label="Mobile navigation">
+  <button class="tab active" data-tab="browse" aria-current="page" data-i18n="layout.saves" onclick="switchTab('browse')">Saves</button>
+  <button class="tab" data-tab="import" data-i18n="nav.import" onclick="switchTab('import')">Import</button>
+  <button class="tab" data-tab="settings" data-i18n="nav.settings" onclick="switchTab('settings')">Settings</button>
+  <button class="tab" id="mobileMenuButton" aria-controls="mobmenu" aria-expanded="false" data-i18n="nav.more" onclick="toggleMenu()">More</button>
 </div>
 
 <script>
@@ -736,9 +846,12 @@ function esc(s) {
 
 function log(m, c) {
   const d = $('log'), t = new Date().toLocaleTimeString();
-  d.innerHTML += '<div class="ll' + (c ? ' ' + c : '') + '">'
-    + '<span class="t">' + t + '</span>' + esc(m) + '</div>';
+  d.insertAdjacentHTML('beforeend', '<div class="ll' + (c ? ' ' + c : '') + '">'
+    + '<span class="t">' + t + '</span>' + esc(m) + '</div>');
   d.scrollTop = d.scrollHeight;
+  const preview = $('mobileLogPreview');
+  preview.textContent = m;
+  preview.className = 'log-preview' + (c ? ' ' + c : '');
 }
 
 function fmtB(b) {
@@ -960,41 +1073,50 @@ function readEntryRecursive(entry, basePath) {
 function toggleOpts() {
   const m = $('optsmenu');
   if (!m) return;
-  m.classList.toggle('open');
+  $('mobileOptionsButton').setAttribute('aria-expanded', m.classList.toggle('open'));
 }
 function closeOpts() {
   const m = $('optsmenu');
-  if (m) m.classList.remove('open');
+  if (!m) return;
+  m.classList.remove('open');
+  $('mobileOptionsButton').setAttribute('aria-expanded', 'false');
 }
 document.addEventListener('click', e => {
   if (!e.target.closest('.opts-menu') && !e.target.closest('[onclick*="toggleOpts"]'))
     closeOpts();
 });
 
-/* ── Hamburger menu ────────────────────────────────── */
-function toggleMenu() {
-  const m = $('mobmenu');
-  m.classList.toggle('open');
+/* ── Mobile navigation ─────────────────────────────── */
+const mobileLayout = window.matchMedia('(max-width: 930px)');
+
+function toggleMenu(open = !$('mobmenu').classList.contains('open')) {
+  $('mobmenu').classList.toggle('open', open);
+  $('mobileMenuButton').setAttribute('aria-expanded', open);
 }
 
-/* ── Drawer toggle (mobile save list) ─────────────── */
-let drawerOpen = false;
-function toggleDrawer() {
-  drawerOpen = !drawerOpen;
-  updateDrawer();
+function toggleBulkActions(open = !$('drawer').classList.contains('bulk-open')) {
+  $('drawer').classList.toggle('bulk-open', open);
+  $('mobileBulkButton').setAttribute('aria-expanded', open);
 }
-function updateDrawer() {
-  const d = $('drawer');
-  const cnt = S.filter(s => s.type === platform).length;
-  if (drawerOpen) {
-    d.classList.remove('collapsed');
-    $('dtog').innerHTML = '\u25BE ' + t('layout.saves', 'Saves')
-      + ' <button class="ptab' + (platform === 'ps5' ? ' active' : '') + '" onclick="event.stopPropagation();setPlatform(\'ps5\')" style="margin-left:8px">PS5</button>'
-      + '<button class="ptab' + (platform === 'ps4' ? ' active' : '') + '" onclick="event.stopPropagation();setPlatform(\'ps4\')">PS4</button>';
-  } else {
-    d.classList.add('collapsed');
-    $('dtog').textContent = '\u25B8 ' + platform.toUpperCase() + ' ' + t('layout.saves', 'Saves') + (cnt ? ' (' + cnt + ')' : '');
+
+function toggleMobileLog() {
+  const button = $('mobileLogButton');
+  const open = button.parentElement.classList.toggle('log-open');
+  button.setAttribute('aria-expanded', open);
+  button.querySelector('.log-arrow').textContent = open ? '▾' : '▴';
+  if (open) $('log').scrollTop = $('log').scrollHeight;
+}
+
+async function showMobileSaveList() {
+  if (bsy) return;
+  if (edName) {
+    await closeEditor();
+    if (edName) return;
   }
+  closeCtxMenu();
+  closeOpts();
+  $('mn').classList.remove('save-detail');
+  $('saveListTitle').focus({ preventScroll: true });
 }
 
 /* ── User selector ─────────────────────────────────── */
@@ -1018,10 +1140,17 @@ async function loadUsers() {
 function toggleUserDD() {
   if (users.length <= 1) return;
   const dd = $('userdd');
-  dd.classList.toggle('open');
+  const open = dd.classList.toggle('open');
+  $('userButton').setAttribute('aria-expanded', open);
+  if (!open) return;
   dd.innerHTML = users.map(u =>
-    '<div class="' + (u.id === curUid ? 'active' : '') + '" onclick="selectUser(\'' + u.id + '\')">' + esc(u.name) + '</div>'
+    '<button type="button" class="' + (u.id === curUid ? 'active' : '') + '" onclick="selectUser(\'' + u.id + '\')">' + esc(u.name) + '</button>'
   ).join('');
+}
+
+function closeUserDD() {
+  $('userdd').classList.remove('open');
+  $('userButton').setAttribute('aria-expanded', 'false');
 }
 
 function profileQuery(params, uid = curUid) {
@@ -1034,7 +1163,12 @@ function saveVisibleForProfile(save, uid) {
 
 async function selectUser(uid) {
   const user = users.find(u => u.id === uid);
-  if (!user || uid === curUid || bsy || bulkRunning || activeSaveTransfer || onlineImporting) return;
+  if (uid === curUid) { closeUserDD(); return; }
+  if (!user || bsy || bulkRunning || activeSaveTransfer || onlineImporting) return;
+  if (mobileLayout.matches && edName) {
+    await closeEditor();
+    if (edName) return;
+  }
   if (mt) {
     bsy = true;
     try {
@@ -1049,28 +1183,53 @@ async function selectUser(uid) {
   curUid = uid;
   $('curuser').removeAttribute('data-i18n');
   $('curuser').textContent = user.name;
-  $('userdd').classList.remove('open');
+  closeUserDD();
   closeCtxMenu();
   bulkSel.clear();
   si = -1; mt = null; cf = [];
-  renderL(); renderTB(); renderCt(); updateDrawer();
+  renderL(); renderTB(); renderCt();
 }
 
 document.addEventListener('click', e => {
-  if (!e.target.closest('.user-sel')) $('userdd').classList.remove('open');
+  if (!e.target.closest('.user-sel')) closeUserDD();
+  if (!e.target.closest('#mobmenu, #mobileMenuButton')) toggleMenu(false);
+});
+
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  if ($('mobmenu').classList.contains('open')) {
+    toggleMenu(false);
+    $('mobileMenuButton').focus();
+  }
+  if ($('userdd').classList.contains('open')) {
+    closeUserDD();
+    $('userButton').focus();
+  }
+  closeOpts();
+  closeCtxMenu();
 });
 
 /* ── Tab switching ─────────────────────────────────── */
-function switchTab(t) {
-  if (onlineImporting || activeSaveTransfer || bulkRunning) return;
+async function switchTab(t) {
+  if (onlineImporting || activeSaveTransfer || bulkRunning || (mobileLayout.matches && bsy)) return;
+  if (mobileLayout.matches && edName) {
+    if (bsy) return;
+    await closeEditor();
+    if (edName) return;
+  }
   if (encryptResignDialog) closeEncryptResignDialog();
   tab = t;
-  document.querySelectorAll('nav .tab, .mob-menu .tab').forEach(b => {
-    b.className = 'tab' + (b.dataset.tab === t ? ' active' : '');
+  document.querySelectorAll('.tab[data-tab]').forEach(b => {
+    const active = b.dataset.tab === t;
+    b.classList.toggle('active', active);
+    if (active) b.setAttribute('aria-current', 'page');
+    else b.removeAttribute('aria-current');
   });
-  $('mn').className = t === 'browse' ? 'main' : 'main full';
-  /* Close mobile menu */
-  $('mobmenu').classList.remove('open');
+  $('mn').classList.remove('save-detail');
+  $('mn').classList.toggle('full', t !== 'browse');
+  $('mobileMenuButton').classList.toggle('active', !!$('mobmenu').querySelector('.tab.active'));
+  closeCtxMenu();
+  toggleMenu(false);
   if (t === 'browse') load();
   renderTB();
   renderCt();
@@ -1085,7 +1244,6 @@ async function load() {
     bulkSel.clear();
     renderL();
     renderTB();
-    updateDrawer();
     log(t('status.loaded_saves', 'Loaded {count} saves', {count: S.length}), 'ok');
   } catch (e) {
     log(t('status.failed', 'Failed: {error}', {error: e.message}), 'err');
@@ -1099,21 +1257,35 @@ let exG = new Set(); /* expanded groups */
 let usbDrawerOpen = false;
 let platform = 'ps5';
 
-function setPlatform(p) {
-  if (activeSaveTransfer || bulkRunning) return;
+async function setPlatform(p) {
+  if (p === platform || bsy || activeSaveTransfer || bulkRunning) return;
+  if (mt) {
+    bsy = true;
+    try {
+      await unmountIfNeeded();
+    } catch (e) {
+      log(e.message, 'err');
+      return;
+    } finally {
+      bsy = false;
+    }
+  }
   platform = p;
-  $('ptab5').className = 'ptab' + (p === 'ps5' ? ' active' : '');
-  $('ptab4').className = 'ptab' + (p === 'ps4' ? ' active' : '');
+  for (const [type, id] of [['ps5', 'ptab5'], ['ps4', 'ptab4']]) {
+    $(id).classList.toggle('active', p === type);
+    $(id).setAttribute('aria-pressed', p === type);
+  }
   si = -1; mt = null; cf = [];
   bulkSel.clear();
-  renderL(); renderTB(); renderCt(); updateDrawer();
+  renderL(); renderTB(); renderCt();
 }
 
 function bulkTitleCheckbox(titleId, anyUsb) {
-  if (anyUsb) return '<span style="width:22px;flex-shrink:0"></span>';
+  if (anyUsb) return '<span class="bulk-placeholder"></span>';
   const on = bulkSel.has(titleId) ? ' checked' : '';
   const tid = esc(titleId).replace(/'/g, "\\'");
-  return '<input type="checkbox" class="bulk-cb" onclick="event.stopPropagation();toggleBulkTitle(\'' + tid + '\')"' + on + '>';
+  return '<label class="bulk-check" onclick="event.stopPropagation()"><input type="checkbox" class="bulk-cb" aria-label="'
+    + esc(t('bulk.select_title', 'Select {title} for backup', { title: titleId })) + '" onchange="toggleBulkTitle(\'' + tid + '\')"' + on + '></label>';
 }
 
 function visibleBulkTitles() {
@@ -1165,9 +1337,9 @@ function renderGroup(g, h) {
   const badge = '<span class="badge badge-' + gtype + '">' + gtype.toUpperCase() + '</span>';
   const anyUsb = g.items.every(i => S[i].usb);
   const gkey = (anyUsb ? 'usb:' : '') + g.title_id;
-  const tdots = '<span class="title-dots" onclick="event.stopPropagation();showTitleMenu(event,\'' + esc(g.title_id).replace(/'/g, "\\'") + '\',' + anyUsb + ')">\u22EE</span>';
+  const tdots = '<button type="button" class="title-dots" aria-label="' + t('common.options', 'Options') + '" onclick="event.stopPropagation();showTitleMenu(event,\'' + esc(g.title_id).replace(/'/g, "\\'") + '\',' + anyUsb + ')">\u22EE</button>';
   function saveDots(idx) {
-    return '<span class="title-dots" onclick="event.stopPropagation();showSaveMenu(event,' + idx + ')">\u22EE</span>';
+    return '<button type="button" class="title-dots" aria-label="' + t('common.options', 'Options') + '" onclick="event.stopPropagation();showSaveMenu(event,' + idx + ')">\u22EE</button>';
   }
   if (g.items.length === 1) {
     const i = g.items[0], s = S[i];
@@ -1190,7 +1362,7 @@ function renderGroup(g, h) {
         const bu = s.backup ? '<span class="badge badge-bu">' + t('badge.backup', 'BACKUP') + '</span>' : '';
         const dots = saveDots(i);
         h += '<div class="sv' + (i === si ? ' sel' : '') + '" onclick="sel(' + i + ')" style="padding-left:16px">';
-        h += '<div class="sv-row"><span style="width:22px;flex-shrink:0"></span>';
+        h += '<div class="sv-row"><span class="bulk-placeholder"></span>';
         h += '<div class="sv-body"><div class="sn" style="color:var(--tx)">' + bu + esc(s.save_name) + dots + '</div></div></div></div>';
       });
     }
@@ -1332,23 +1504,23 @@ function renderCt() {
 }
 
 function settingsInput(id, label, value, type, extra) {
-  return '<label style="display:block;margin:8px 0 4px;font-size:10px;color:var(--dm);font-weight:700;text-transform:uppercase;letter-spacing:1px">' + label + '</label>'
+  return '<label for="' + id + '" style="display:block;margin:8px 0 4px;font-size:10px;color:var(--dm);font-weight:700;text-transform:uppercase;letter-spacing:1px">' + label + '</label>'
     + '<input id="' + id + '" type="' + (type || 'text') + '" value="' + esc(value || '') + '" ' + (extra || '')
     + ' style="width:100%;background:var(--bg);border:1px solid var(--bd);color:var(--tx);padding:8px 10px;border-radius:8px;font-family:monospace;font-size:12px">';
 }
 
 function settingsTextarea(id, label, value, rows) {
-  return '<label style="display:block;margin:8px 0 4px;font-size:10px;color:var(--dm);font-weight:700;text-transform:uppercase;letter-spacing:1px">' + label + '</label>'
+  return '<label for="' + id + '" style="display:block;margin:8px 0 4px;font-size:10px;color:var(--dm);font-weight:700;text-transform:uppercase;letter-spacing:1px">' + label + '</label>'
     + '<textarea id="' + id + '" rows="' + (rows || 6) + '" '
     + 'style="width:100%;background:var(--bg);border:1px solid var(--bd);color:var(--tx);padding:8px 10px;border-radius:8px;font-family:monospace;font-size:12px;resize:vertical">'
     + esc(value || '') + '</textarea>';
 }
 
 function languageSettingsHtml() {
-  return '<div style="padding:18px;max-width:760px;width:100%">'
+  return '<div class="settings-page" style="padding:18px;max-width:760px;width:100%">'
     + '<div style="font-size:18px;font-weight:800;color:var(--tx);margin-bottom:12px">' + t('settings.title', 'Settings') + '</div>'
     + '<div style="background:var(--s1);border:1px solid var(--bd);border-radius:12px;padding:16px;margin-bottom:16px">'
-    + '<label style="display:block;margin:8px 0 4px;font-size:10px;color:var(--dm);font-weight:700;text-transform:uppercase;letter-spacing:1px">' + t('settings.language', 'Interface Language') + '</label>'
+    + '<label for="setLanguage" style="display:block;margin:8px 0 4px;font-size:10px;color:var(--dm);font-weight:700;text-transform:uppercase;letter-spacing:1px">' + t('settings.language', 'Interface Language') + '</label>'
     + '<select id="setLanguage" onchange="setLanguage(this.value)" style="width:100%;background:var(--bg);border:1px solid var(--bd);color:var(--tx);padding:8px 10px;border-radius:8px">'
     + languageOptionsHtml() + '</select>'
     + '<div style="font-size:10px;color:var(--dm);margin-top:4px">' + t('settings.language_help', 'The language preference is saved only in this browser.') + '</div>'
@@ -1946,8 +2118,12 @@ async function testServiceAccount() {
 
 /* ── Render toolbar ────────────────────────────────── */
 function renderTB() {
+  if (!mt) $('mn').classList.remove('save-detail');
   let h = '';
   if (tab === 'browse' && mt) {
+    h += '<button type="button" class="mobile-back" onclick="showMobileSaveList()" ' + (bsy ? 'disabled' : '') + '>'
+      + '<span aria-hidden="true">‹&nbsp;</span>' + t('layout.saves', 'Saves') + '</button>';
+    h += '<div class="save-details">';
     h += '<img src="/api/icon?t=' + Date.now() + '" '
       + 'style="width:100px;height:56px;border-radius:6px;object-fit:cover" '
       + 'onerror="this.style.display=\'none\'">';
@@ -1955,12 +2131,12 @@ function renderTB() {
     h += '<div style="flex:1;min-width:0">';
     h += '<div style="font-size:16px;font-weight:700;color:var(--tx);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'
       + (stitle ? esc(stitle) : t('saves.untitled', 'Untitled')) + '</div>';
-    h += '<div style="font-size:13px;color:var(--dm);margin-top:2px">'
+    h += '<div class="save-meta" style="font-size:13px;color:var(--dm);margin-top:2px">'
       + (mtid ? 'Title ID: <b style="color:var(--tx)">' + esc(mtid) + '</b>  ' : '')
       + (aid ? 'Account ID: <b style="color:var(--tx)">' + esc(aid) + '</b>' : '')
       + '</div>';
     h += (mpt ? '<div style="font-size:11px;color:var(--dm);margin-top:2px;opacity:.5">FTP: ' + esc(mpt) + '</div>' : '');
-    h += '</div>';
+    h += '</div></div>';
 
     const isUsb = si >= 0 && S[si] && S[si].usb;
     if (!isUsb) {
@@ -1973,7 +2149,7 @@ function renderTB() {
       h += '<button class="btn desk-btn" style="background:#8b5cf6" onclick="importUsb()" ' + (bsy ? 'disabled' : '') + '>' + t('toolbar.import_system', 'Import to System') + '</button>';
     }
     h += '<div class="mob-opts">'
-      + '<button class="btn" onclick="toggleOpts()" ' + (bsy ? 'disabled' : '') + '>' + t('common.options', 'Options') + ' \u25BE</button>'
+      + '<button class="btn" id="mobileOptionsButton" aria-controls="optsmenu" aria-expanded="false" onclick="toggleOpts()" ' + (bsy ? 'disabled' : '') + '>' + t('common.options', 'Options') + ' \u25BE</button>'
       + '<div class="opts-menu" id="optsmenu">'
       + (isUsb
         ? '<div onclick="closeOpts();importUsb()" style="color:#8b5cf6">' + t('toolbar.import_system', 'Import to System') + '</div>'
@@ -1993,9 +2169,10 @@ async function sel(i) {
   if (bsy || bulkRunning || tab !== 'browse') return;
   si = i;
   renderL();
-  await mountBrw(i);
-  /* Collapse drawer on mobile after selecting */
-  if (window.innerWidth <= 768 && drawerOpen) toggleDrawer();
+  if (await mountBrw(i)) {
+    $('mn').classList.add('save-detail');
+    if (mobileLayout.matches) $('tb').querySelector('.mobile-back')?.focus({ preventScroll: true });
+  }
 }
 
 /* Match keys by path and basename, never by selection order or image size. */
@@ -3241,6 +3418,7 @@ function showConfirmModal(msg, yesText, noText) {
   return new Promise(resolve => {
     const m = document.createElement('div');
     m.id = 'confirmModal';
+    m.className = 'dialog-backdrop';
     m.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.7);display:flex;align-items:center;justify-content:center;z-index:999';
     m.innerHTML =
       '<div style="background:var(--s1);border:1px solid var(--bd);border-radius:12px;padding:24px;max-width:400px;text-align:center">'
@@ -3265,6 +3443,7 @@ async function showSfoModal(opts) {
   } catch(e) {}
   return new Promise(resolve => {
     const m = document.createElement('div');
+    m.className = 'dialog-backdrop';
     m.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.7);display:flex;align-items:center;justify-content:center;z-index:999';
     const listHtml = titles.length ? titles.map((t,i) =>
       '<div class="sfo-row" data-i="'+i+'" style="display:flex;align-items:center;padding:8px 10px;cursor:pointer;border-bottom:1px solid var(--bd);transition:background .15s"'
@@ -3345,7 +3524,7 @@ async function mountBrw(i) {
     log('Mounting ' + s.title_id + '/' + s.save_name + '...');
     let r = await fetch('/api/mount' + profileQuery({ idx: i }));
     let d = await r.json();
-    if (d.error) { log('Mount failed: ' + d.error, 'err'); bsy = false; renderCt(); return }
+    if (d.error) throw new Error(d.error);
     mt = true;
     cf = d.files || [];
     aid = d.account_id || '';
@@ -3371,11 +3550,15 @@ async function mountBrw(i) {
         }
       }
     }
+    return true;
   } catch (e) {
-    log('Error: ' + e.message, 'err');
+    log('Mount failed: ' + e.message, 'err');
+    renderCt();
+    return false;
+  } finally {
+    bsy = false;
+    renderTB();
   }
-  bsy = false;
-  renderTB();
 }
 
 /* ── Render file tree ──────────────────────────────── */
@@ -3397,20 +3580,20 @@ function renderF() {
     if (f.dir) {
       const o = ex.has(f.name);
       const fn = esc(f.name).replace(/'/g, "\\'");
-      h += '<div class="fi dir" style="padding-left:' + (16 + d * 16) + 'px" onclick="tog(' + i + ')">';
-      h += (o ? '\u25BE \u{1F4C1} ' : '\u25B8 \u{1F4C1} ') + esc(nm);
-      if (!isUsb) h += '<span class="dir-dots" onclick="event.stopPropagation();showDirMenu(event,\'' + fn + '\')">\u22EE</span>';
+      h += '<div class="fi dir" style="padding-left:' + Math.min(16 + d * 16, mobileLayout.matches ? 60 : Infinity) + 'px" onclick="tog(' + i + ')">';
+      h += '<span class="file-name">' + (o ? '\u25BE \u{1F4C1} ' : '\u25B8 \u{1F4C1} ') + esc(nm) + '</span>';
+      if (!isUsb) h += '<button type="button" class="dir-dots" aria-label="' + t('common.options', 'Options') + '" onclick="event.stopPropagation();showDirMenu(event,\'' + fn + '\')">\u22EE</button>';
       h += '</div>';
     } else {
       const fn = esc(f.name).replace(/'/g, "\\'");
-      const clickAttr = ' onclick="openEditor(\'' + fn + '\',' + f.size + ')" style="cursor:pointer;padding-left:' + (16 + d * 16) + 'px"';
+      const clickAttr = ' onclick="openEditor(\'' + fn + '\',' + f.size + ')" style="cursor:pointer;padding-left:' + Math.min(16 + d * 16, mobileLayout.matches ? 60 : Infinity) + 'px"';
       if (isUsb) {
         h += '<div class="fi"' + clickAttr + '>';
       } else {
         h += '<div class="fi"' + clickAttr + ' oncontextmenu="showCtxMenu(event,\'' + fn + '\')">';
       }
-      h += '\u{1F4C4} ' + esc(nm)
-        + '<span class="dir-dots" onclick="event.stopPropagation();showCtxMenu(event,\'' + fn + '\')">\u22EE</span>'
+      h += '<span class="file-name">\u{1F4C4} ' + esc(nm) + '</span>'
+        + '<button type="button" class="dir-dots" aria-label="' + t('common.options', 'Options') + '" onclick="event.stopPropagation();showCtxMenu(event,\'' + fn + '\')">\u22EE</button>'
         + '<span class="sz">' + fmtB(f.size) + '</span></div>';
     }
   });
@@ -3430,6 +3613,14 @@ function closeCtxMenu() {
   if (m) m.remove();
 }
 
+function placeContextMenu(menu, event) {
+  document.body.appendChild(menu);
+  if (mobileLayout.matches) return;
+  const { width, height } = menu.getBoundingClientRect();
+  menu.style.left = Math.max(4, Math.min(event.clientX, window.innerWidth - width - 4)) + 'px';
+  menu.style.top = Math.max(4, Math.min(event.clientY, window.innerHeight - height - 4)) + 'px';
+}
+
 function showDirMenu(e, dirName) {
   e.preventDefault();
   closeCtxMenu();
@@ -3438,12 +3629,7 @@ function showDirMenu(e, dirName) {
   m.id = 'ctxmenu';
   const fn = dirName.replace(/'/g, "\\'");
   m.innerHTML = '<div onclick="uploadToDir(\'' + fn + '\')">' + t('file.upload_here', 'Upload File Here') + '</div>';
-  m.style.left = e.clientX + 'px';
-  m.style.top = e.clientY + 'px';
-  document.body.appendChild(m);
-  const r = m.getBoundingClientRect();
-  if (r.right > window.innerWidth) m.style.left = (window.innerWidth - r.width - 4) + 'px';
-  if (r.bottom > window.innerHeight) m.style.top = (window.innerHeight - r.height - 4) + 'px';
+  placeContextMenu(m, e);
 }
 
 function uploadToDir(dirName) {
@@ -3501,12 +3687,7 @@ function showTitleMenu(e, titleId, isUsb) {
       + t('toolbar.delete_all', 'Delete All Saves') + '</div>';
   }
   m.innerHTML = items;
-  m.style.left = e.clientX + 'px';
-  m.style.top = e.clientY + 'px';
-  document.body.appendChild(m);
-  const r = m.getBoundingClientRect();
-  if (r.right > window.innerWidth) m.style.left = (window.innerWidth - r.width - 4) + 'px';
-  if (r.bottom > window.innerHeight) m.style.top = (window.innerHeight - r.height - 4) + 'px';
+  placeContextMenu(m, e);
 }
 
 async function showExportModal(titleId, decrypted) {
@@ -3518,6 +3699,7 @@ async function showExportModal(titleId, decrypted) {
 
   const m = document.createElement('div');
   m.id = 'exportModal';
+  m.className = 'dialog-backdrop';
   m.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.7);display:flex;align-items:center;justify-content:center;z-index:999';
   m.innerHTML =
     '<div style="background:var(--s1);border:1px solid var(--bd);border-radius:12px;padding:24px;max-width:400px;width:90%">'
@@ -3585,6 +3767,7 @@ async function showDumpAllUsbModal() {
   let usbHtml = '<div style="color:var(--dm);font-size:12px;margin-top:8px">Checking USB drives...</div>';
   const m = document.createElement('div');
   m.id = 'dumpAllModal';
+  m.className = 'dialog-backdrop';
   m.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.7);display:flex;align-items:center;justify-content:center;z-index:999';
   m.innerHTML =
     '<div style="background:var(--s1);border:1px solid var(--bd);border-radius:12px;padding:24px;max-width:400px;width:90%">'
@@ -3691,12 +3874,7 @@ function showSaveMenu(e, idx) {
   }
   items += '<div class="ctx-del" onclick="deleteSave(' + idx + ')">' + t('common.delete', 'Delete') + '</div>';
   m.innerHTML = items;
-  m.style.left = e.clientX + 'px';
-  m.style.top = e.clientY + 'px';
-  document.body.appendChild(m);
-  const r = m.getBoundingClientRect();
-  if (r.right > window.innerWidth) m.style.left = (window.innerWidth - r.width - 4) + 'px';
-  if (r.bottom > window.innerHeight) m.style.top = (window.innerHeight - r.height - 4) + 'px';
+  placeContextMenu(m, e);
 }
 
 async function importSingleUsb(idx) {
@@ -3822,13 +4000,7 @@ function showCtxMenu(e, fname) {
     items += '<div class="ctx-del" onclick="ctxDelete(\'' + fn + '\')">' + t('common.delete', 'Delete') + '</div>';
   }
   m.innerHTML = items;
-  m.style.left = e.clientX + 'px';
-  m.style.top = e.clientY + 'px';
-  document.body.appendChild(m);
-  /* Keep menu within viewport */
-  const r = m.getBoundingClientRect();
-  if (r.right > window.innerWidth) m.style.left = (window.innerWidth - r.width - 4) + 'px';
-  if (r.bottom > window.innerHeight) m.style.top = (window.innerHeight - r.height - 4) + 'px';
+  placeContextMenu(m, e);
 }
 
 document.addEventListener('click', closeCtxMenu);
@@ -5235,9 +5407,6 @@ async function shutdown() {
 /* ── Init ──────────────────────────────────────────── */
 async function init() {
   applyLanguage();
-  if (window.innerWidth <= 768) $('drawer').classList.add('collapsed');
-  else drawerOpen = true;
-  updateDrawer();
   await loadUsers();
   await load();
   setInterval(() => {

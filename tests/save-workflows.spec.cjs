@@ -690,3 +690,105 @@ test('all-profile Cloud backs up either the chosen game or the entire console wi
   expect(archived).toEqual([[game, first], [game, second], [otherGame, second]]);
   await expect(page.locator('#curuser')).toHaveText('First');
 });
+
+test.describe('mobile layout', () => {
+  test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+
+  test('save list, profiles and backup options remain accessible by touch', async ({ page }) => {
+    const first = '10000000', second = '10000001';
+    const saves = [
+      { title_id: 'PPSA01234', title_name: 'Длинное название игры на узком экране', uid: first, type: 'ps5', save_name: 'FIRST_SLOT' },
+      { title_id: 'CUSA01234', title_name: 'PS4 game', uid: first, type: 'ps4', save_name: 'PS4_SLOT' },
+      { title_id: 'PPSA05678', title_name: 'Another profile’s game', uid: second, type: 'ps5', save_name: 'SECOND_SLOT' },
+    ];
+    const mounts = [];
+    let unmounts = 0;
+    await openApp(page, {
+      '/api/users': route => json(route, { users: [
+        { id: first, name: 'FirstPlayer' }, { id: second, name: 'Игрок с длинным ником' },
+      ] }),
+      '/api/saves': route => json(route, { saves }),
+      '/api/mount': (route, url) => {
+        mounts.push(Object.fromEntries(url.searchParams));
+        return json(route, {
+          title_id: saves[0].title_id, save_title: saves[0].title_name,
+          files: [{ name: 'very_long_filename_that_wraps_on_narrow_displays.dat', size: 12 }],
+        });
+      },
+      '/api/unmount': route => {
+        unmounts++;
+        return json(route, { ok: true });
+      },
+    }, first);
+    await expect(page.getByText('FIRST_SLOT', { exact: true })).toBeVisible();
+    await expect(page.locator('.main .right')).toBeHidden();
+    await page.locator('#mobileBulkButton').tap();
+    await expect(page.locator('#bulkAllProfiles')).toBeVisible();
+    await expect(page.locator('#bulkDumpAll')).toBeVisible();
+    await page.locator('#svs .bulk-check').tap({ position: { x: 4, y: 22 } });
+    await expect(page.getByRole('checkbox', { name: 'Select PPSA01234 for backup' })).toBeChecked();
+    expect(mounts).toEqual([]);
+    await page.locator('#bulkAllProfiles').tap();
+    const dialog = page.getByRole('dialog', { name: 'Back Up All Profiles' });
+    await expect(dialog.getByRole('button', { name: 'Cloud' })).toBeVisible();
+    await dialog.getByRole('button', { name: 'Cancel' }).tap();
+    await page.locator('#mobileBulkButton').tap();
+    await expect(page.locator('#bulkBar')).toBeHidden();
+
+    await page.locator('#svs .title-dots').tap();
+    const menu = page.locator('#ctxmenu');
+    await expect(menu.getByText('Cloud Backup All', { exact: true })).toBeVisible();
+    const rect = await menu.boundingBox();
+    expect(rect.x).toBeGreaterThanOrEqual(0);
+    expect(rect.x + rect.width).toBeLessThanOrEqual(390);
+    await page.keyboard.press('Escape');
+
+    await page.getByText('FIRST_SLOT', { exact: true }).tap();
+    await expect(page.locator('#drawer')).toBeHidden();
+    await expect(page.getByText('very_long_filename_that_wraps_on_narrow_displays.dat', { exact: false })).toBeVisible();
+    expect(mounts).toEqual([{ idx: '0', uid: first }]);
+    await page.locator('#mobileOptionsButton').tap();
+    await expect(page.locator('#optsmenu').getByText('Dump to USB', { exact: true })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await page.locator('.mobile-back').tap();
+    await expect(page.getByText('FIRST_SLOT', { exact: true })).toBeVisible();
+    await page.locator('#ptab4').tap();
+    await expect(page.getByText('PS4_SLOT', { exact: true })).toBeVisible();
+    expect(unmounts).toBe(1);
+    await page.locator('#ptab5').tap();
+    await page.locator('#userButton').tap();
+    await page.locator('#userdd').getByRole('button', { name: 'Игрок с длинным ником' }).tap();
+    await expect(page.getByText('SECOND_SLOT', { exact: true })).toBeVisible();
+    await expect(page.getByText('FIRST_SLOT', { exact: true })).toBeHidden();
+  });
+
+  test('navigation, settings and terminal fit a narrow phone and landscape layout', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 568 });
+    await openApp(page, {
+      '/api/settings/cloud': route => json(route, { config: { provider: 'ftp' } }),
+    });
+    const mobileNav = page.getByRole('navigation', { name: 'Mobile navigation' });
+    await expect(mobileNav).toBeVisible();
+    await mobileNav.getByRole('button', { name: 'Import', exact: true }).tap();
+    await expect(page.getByRole('button', { name: 'Browse File', exact: true })).toBeVisible();
+    await mobileNav.getByRole('button', { name: 'More', exact: true }).tap();
+    await page.locator('#mobmenu').getByRole('button', { name: 'Encrypt', exact: true }).tap();
+    await expect(page.getByRole('button', { name: 'Browse ZIP', exact: true })).toBeVisible();
+    await mobileNav.getByRole('button', { name: 'Settings', exact: true }).tap();
+    await expect(page.locator('#setFtpHost')).toBeVisible();
+    await expect(page.locator('#setFtpHost')).toHaveCSS('font-size', '16px');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+    expect(await page.locator('#ct').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+
+    await expect(page.locator('#log')).toBeHidden();
+    await page.locator('#mobileLogButton').tap();
+    await expect(page.locator('#log')).toBeVisible();
+    await page.locator('#mobileLogButton').tap();
+    await mobileNav.getByRole('button', { name: 'Saves', exact: true }).tap();
+    await page.setViewportSize({ width: 667, height: 375 });
+    await page.locator('#mobileBulkButton').tap();
+    await expect(page.locator('#bulkAllProfiles')).toBeVisible();
+    const list = await page.locator('#svs').boundingBox();
+    expect(list.height).toBeGreaterThan(40);
+  });
+});
