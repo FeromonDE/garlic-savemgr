@@ -822,6 +822,7 @@
      g_cloud_state.progress = 0;
      g_cloud_state.last_ok = 0;
      g_cloud_state.last_error[0] = 0;
+     g_cloud_state.last_remote[0] = 0;
      snprintf(g_cloud_state.active, sizeof(g_cloud_state.active), "%s", active ? active : "Cloud upload");
      pthread_mutex_unlock(&g_cloud_mtx);return 0;
  }
@@ -3292,6 +3293,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
 
  typedef struct {
      int is_title;
+     int all_profiles;
      int auto_job;
      save_entry_t save;
      char title_id[32];
@@ -4032,6 +4034,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
  }
 
  typedef struct {
+     char title_id[sizeof(((save_entry_t *)0)->title_id)];
      char uid[sizeof(((save_entry_t *)0)->user_id)];
      char folder[40];
      int needs_suffix;
@@ -4066,26 +4069,32 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
  }
 
  /* Called with g_mtx held. The caller owns the list across subsequent scans. */
- static int cloud_auto_profiles(const char *title_id, backup_profile_t **out) {
+ static int cloud_title_profiles(const char *title_id, backup_profile_t **out) {
      backup_profile_t *profiles = calloc((size_t)g_save_count + 1, sizeof(*profiles));
      *out = profiles;
      if (!profiles) return -1;
      int count = 0;
      for (int i = 0; i < g_save_count; i++) {
          const save_entry_t *save = &g_saves[i];
-         if (save->is_usb || !save->user_id[0] || strcmp(save->title_id, title_id) != 0)
+         if (save->is_usb || !save->title_id[0] || !valid_profile_id(save->user_id) ||
+             (title_id && strcmp(save->title_id, title_id) != 0))
              continue;
          int existing = 0;
-         while (existing < count && strcmp(profiles[existing].uid, save->user_id) != 0) existing++;
+         while (existing < count &&
+                (strcmp(profiles[existing].title_id, save->title_id) != 0 ||
+                 strcmp(profiles[existing].uid, save->user_id) != 0))
+             existing++;
          if (existing < count) continue;
 
          backup_profile_t *profile = &profiles[count++];
+         snprintf(profile->title_id, sizeof(profile->title_id), "%s", save->title_id);
          snprintf(profile->uid, sizeof(profile->uid), "%s", save->user_id);
          backup_profile_folder(profile->uid, profile->folder);
          if (profile->folder[0]) {
              profile->needs_suffix = backup_reserved_folder(profile->folder);
              for (int j = 0; j < existing; j++) {
-                 if (strcasecmp(profiles[j].folder, profile->folder) != 0) continue;
+                 if (strcmp(profiles[j].title_id, profile->title_id) != 0 ||
+                     strcasecmp(profiles[j].folder, profile->folder) != 0) continue;
                  profiles[j].needs_suffix = 1;
                  profile->needs_suffix = 1;
              }
@@ -4105,17 +4114,12 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              snprintf(profile->folder + len, sizeof(profile->folder) - len, "~%s", profile->uid);
          }
      }
-     if (pe_is_title(title_id)) {
-         uint64_t sig = 0;
-         pe_signature(PE_SAVE_ROOT, "", PE_SAVE_DEPTH, &sig);
-         if (sig) count++;
-     }
      return count;
  }
 
  static void cloud_profile_folder(const char *title, const char *uid, char folder[40]) {
      backup_profile_t *profiles = NULL;
-     int count = cloud_auto_profiles(title, &profiles);
+     int count = cloud_title_profiles(title, &profiles);
      folder[0] = 0;
      for (int i = 0; i < count; i++) {
          if (strcmp(profiles[i].uid, uid)) continue;
@@ -4324,20 +4328,21 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
 
  static void *cloud_upload_thread(void *arg) {
      cloud_job_args_t *job = arg;
-     const char *title_id = job->is_title ? job->title_id : job->save.title_id;
+     const char *requested_title = job->is_title ? job->title_id : job->save.title_id;
      char err[256] = {0}, result[1024] = {0};
      cloud_config_t cfg;
      backup_profile_t *profiles = NULL;
      char *iobuf = NULL;
-     int count = 1, saved = 0, completed = 0, attempted = 0;
+     int count = job->all_profiles ? 0 : 1;
+     int saved = 0, completed = 0, attempted = 0;
 
      if (cloud_load_config(&cfg, err, sizeof(err)) < 0) goto done;
      if (!cfg.enabled) {
          snprintf(err, sizeof(err), "Cloud backup is disabled in config");
          goto done;
      }
-     if (!cloud_title_is_watched(&cfg, title_id)) {
-         snprintf(err, sizeof(err), "Title %s is not in watch_titles", title_id);
+     if (!job->all_profiles && !cloud_title_is_watched(&cfg, requested_title)) {
+         snprintf(err, sizeof(err), "Title %s is not in watch_titles", requested_title);
          goto done;
      }
      iobuf = malloc(BUF_SIZE);
@@ -4346,14 +4351,24 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          goto done;
      }
 
-     if (job->auto_job) {
+     if (job->auto_job || job->all_profiles) {
          pthread_mutex_lock(&g_mtx);
+         if (job->all_profiles && g_mounted && unmount_save() < 0) {
+             pthread_mutex_unlock(&g_mtx);
+             snprintf(err, sizeof(err), "Cannot unmount the active save");
+             goto done;
+         }
          scan_saves();
-         count = cloud_auto_profiles(title_id, &profiles);
+         count = cloud_title_profiles(requested_title[0] ? requested_title : NULL, &profiles);
+         if (count >= 0 && job->auto_job && pe_is_title(requested_title)) {
+             uint64_t sig = 0;
+             pe_signature(PE_SAVE_ROOT, "", PE_SAVE_DEPTH, &sig);
+             if (sig) count++;
+         }
          pthread_mutex_unlock(&g_mtx);
          if (count < 1) {
              snprintf(err, sizeof(err), "%s", count < 0 ? "Out of memory" :
-                      "No system saves found for this title");
+                      (requested_title[0] ? "No system saves found for this title" : "No system saves found"));
              goto done;
          }
      }
@@ -4361,6 +4376,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      char stamp[32];
      cloud_timestamp(stamp, sizeof(stamp));
      for (int p = 0; p < count; p++) {
+         const char *title_id = profiles && profiles[p].title_id[0] ? profiles[p].title_id : requested_title;
          const char *uid = profiles ? profiles[p].uid : (job->is_title ? job->uid : job->save.user_id);
          char manual_folder[40];
          const char *folder = profiles ? profiles[p].folder : manual_folder;
@@ -4410,6 +4426,8 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
                                           &completed, &attempted, result, sizeof(result),
                                           archive_err, sizeof(archive_err)) == 0) {
              saved++;
+             if (job->all_profiles && archive_err[0] && !err[0])
+                 snprintf(err, sizeof(err), "%s/%s: %.190s", title_id, target_user, archive_err);
          } else {
              logprintf("[GarlicMgr] Backup failed for %s/%s: %s\n", title_id, target_user, archive_err);
              if (!err[0])
@@ -4421,10 +4439,10 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
  done:
      free(profiles);
      free(iobuf);
-     if (count > 1)
+     if (count > 1 || (job->all_profiles && count > 0))
          snprintf(result, sizeof(result), "%d/%d archives saved, %d/%d targets complete",
                   saved, count, completed, attempted);
-     if (saved > 0 && saved == count) {
+     if (saved > 0 && saved == count && (!job->all_profiles || completed == attempted)) {
          logprintf("[GarlicMgr] Cloud upload complete: %s\n", result);
          notify("Garlic SaveMgr: backup %d/%d done", completed, attempted);
          cloud_set_done(1, NULL, result);
@@ -4439,7 +4457,9 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
 
  static int cloud_start_job(cloud_job_args_t *job, char *err, size_t err_sz) {
      char active[128];
-     if (job->is_title)
+     if (job->all_profiles && !job->title_id[0])
+         snprintf(active, sizeof(active), "Backing up all profiles");
+     else if (job->is_title)
          snprintf(active, sizeof(active), "Uploading title %s", job->title_id);
      else
          snprintf(active, sizeof(active), "Uploading %s/%s", job->save.title_id, job->save.save_name);
@@ -5023,6 +5043,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          "\"host\":\"%s\",\"port\":%d,"
          "\"remote_path\":\"%s\",\"use_tls\":%s,\"watch_count\":%d,"
          "\"direct_drive_supported\":false,\"profile_scoped_manual_backups\":true,"
+         "\"all_profile_title_backups\":true,"
          "\"running\":%s,\"progress\":%d,\"active\":\"%s\","
          "\"last_ok\":%s,\"last_error\":\"%s\",\"last_remote\":\"%s\","
          "\"config_error\":\"%s\"}",
@@ -5318,8 +5339,20 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
  }
 
  static void cloud_begin_upload_title(int sock, const char *url) {
-     char tid[32], uid[16];
-     if (!read_archive_title_selection(sock, url, tid, uid)) return;
+     char tid[32] = {0}, uid[16] = {0}, scope[8];
+     int has_scope = request_id(url, "profiles", scope, sizeof(scope));
+     int all_profiles = has_scope == 1 && strcmp(scope, "all") == 0;
+     int library = all_profiles && request_id(url, "id", tid, sizeof(tid)) == 0;
+     if (!library && !read_title_selection(sock, url, tid, uid)) return;
+     if ((has_scope != 0 && !all_profiles) ||
+         (all_profiles && request_id(url, "uid", uid, sizeof(uid)) != 0)) {
+         http_json(sock, "{\"error\":\"Invalid backup profile selection\"}");
+         return;
+     }
+     if (!all_profiles && !uid[0]) {
+         http_json(sock, "{\"error\":\"Select a console profile before exporting or backing up saves\"}");
+         return;
+     }
      char mode[16] = "enc";
      char *mp = strstr(url, "mode=");
      if (mp) url_param_decode(mp + 5, mode, sizeof(mode));
@@ -5328,15 +5361,18 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          return;
      }
 
-     pthread_mutex_lock(&g_mtx);
-     scan_saves();
-     int found = check_title_profile(sock, tid, uid);
-     pthread_mutex_unlock(&g_mtx);
-     if (!found) return;
+     if (!all_profiles) {
+         pthread_mutex_lock(&g_mtx);
+         scan_saves();
+         int found = check_title_profile(sock, tid, uid);
+         pthread_mutex_unlock(&g_mtx);
+         if (!found) return;
+     }
 
      cloud_job_args_t *job = calloc(1, sizeof(*job));
      if (!job) { http_json(sock, "{\"error\":\"Out of memory\"}"); return; }
      job->is_title = 1;
+     job->all_profiles = all_profiles;
      snprintf(job->title_id, sizeof(job->title_id), "%s", tid);
      snprintf(job->uid, sizeof(job->uid), "%s", uid);
 

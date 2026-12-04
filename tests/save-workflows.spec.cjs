@@ -638,16 +638,17 @@ test('all-profile browser backup downloads separate game and profile ZIPs', asyn
   await expect(page.locator('#curuser')).toHaveText('First');
 });
 
-test('a game can be backed up to cloud for both profiles without switching profiles', async ({ page }) => {
+test('all-profile Cloud backs up either the chosen game or the entire console without a browser profile', async ({ page }) => {
   const first = '10000000', second = '10000001';
   const game = 'PPSA01234', otherGame = 'PPSA05678';
   const uploads = [];
   let running = false, reportRunning = false;
-  const saves = [
-    { title_id: game, uid: first, type: 'ps5', save_name: 'SAME_SLOT' },
-    { title_id: game, uid: second, type: 'ps5', save_name: 'SAME_SLOT' },
-    { title_id: otherGame, uid: second, type: 'ps5', save_name: 'OTHER_SLOT' },
+  const saves = [{ title_id: game, uid: first, type: 'ps5', save_name: 'SAME_SLOT' }];
+  const payloadSaves = [...saves,
+    { title_id: game, uid: second },
+    { title_id: otherGame, uid: second },
   ];
+  const archived = [];
   await openApp(page, {
     '/api/users': route => json(route, { users: [{ id: first, name: 'First' }, { id: second, name: 'Second' }] }),
     '/api/saves': route => json(route, { saves }),
@@ -657,13 +658,20 @@ test('a game can be backed up to cloud for both profiles without switching profi
         return json(route, { running: true });
       }
       running = false;
-      return json(route, { profile_scoped_manual_backups: true, last_ok: true });
+      return json(route, {
+        profile_scoped_manual_backups: true, all_profile_title_backups: true, last_ok: true,
+        last_remote: archived.length + '/' + archived.length + ' archives saved',
+      });
     },
     '/api/settings/cloud': route => json(route, { config: { provider: 'ftp' } }),
     '/api/cloud/upload_title': (route, url) => {
       expect(running).toBe(false);
       running = reportRunning = true;
-      uploads.push(Object.fromEntries(url.searchParams));
+      const params = Object.fromEntries(url.searchParams);
+      uploads.push(params);
+      archived.splice(0, archived.length, ...payloadSaves
+        .filter(save => !params.id || params.id === save.title_id)
+        .map(save => [save.title_id, save.uid]));
       return json(route, { ok: true });
     },
   }, first);
@@ -673,7 +681,12 @@ test('a game can be backed up to cloud for both profiles without switching profi
   const dialog = page.getByRole('dialog', { name: 'Back Up All Profiles' });
   await expect(dialog).toContainText('This game’s console saves');
   await dialog.getByRole('button', { name: 'Cloud' }).click();
-  await expect(page.locator('#log')).toContainText('Backup finished: 2 succeeded, 0 failed', { timeout: 10000 });
-  expect(uploads).toEqual([{ id: game, uid: first, mode: 'enc' }, { id: game, uid: second, mode: 'enc' }]);
+  await expect(page.locator('#log')).toContainText('2/2 archives saved', { timeout: 10000 });
+  expect(archived).toEqual([[game, first], [game, second]]);
+  await page.locator('#bulkAllProfiles').click();
+  await dialog.getByRole('button', { name: 'Cloud' }).click();
+  await expect(page.locator('#log')).toContainText('3/3 archives saved', { timeout: 10000 });
+  expect(uploads).toEqual([{ id: game, profiles: 'all', mode: 'enc' }, { profiles: 'all', mode: 'enc' }]);
+  expect(archived).toEqual([[game, first], [game, second], [otherGame, second]]);
   await expect(page.locator('#curuser')).toHaveText('First');
 });

@@ -134,7 +134,7 @@ The manual API endpoints are:
 - `GET /api/cloud/queue_download?id=<queue_id>`
 - `POST /api/cloud/queue_done?id=<queue_id>`
 
-Manual exports and cloud backups require an explicit profile ID. The browser verifies the archive profile before downloading or uploading it. Deletion also requires a profile ID. If `watch_titles` is non-empty, manual cloud uploads are limited to those title IDs. FTP `use_tls` still fails with a clear error instead of silently downgrading.
+Single-profile exports and cloud backups require an explicit profile ID. The browser verifies the archive profile before downloading or uploading it. Deletion also requires a profile ID. **Back Up All Profiles → Cloud** builds a separate archive for each game and profile from the console inventory. The game menu limits that action to one title. The all-profile action includes games outside `watch_titles`. FTP `use_tls` still fails with a clear error instead of silently downgrading.
 
 ## Quick Setup: Local FTP Server (Windows & Docker)
 
