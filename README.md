@@ -8,6 +8,12 @@ PS5 save decrypt/encrypt/browse with embedded web UI.
 2. Open `http://<ps5-ip>:8082` in your browser on your PC
 3. Drag and drop files into the browse tab to add/replace files
 
+## Console profiles
+
+Choose a console profile in Browse before managing saves. Title export, manual cloud backup, USB dumps, deletion, and import use that profile. Switching profiles finalizes the save mounted in the browser.
+
+New USB dumps are stored under `PS5/SAVEDATA/GARLIC/Profiles/<nickname>~<UserID>/<TitleID>/`. Decrypted dumps use a `Decrypted/` folder between the profile and title folders. The ID identifies the owner even when profiles use the same nickname. Existing USB dumps under `GARLIC/<TitleID>/` appear as shared USB saves and can still be imported into the selected profile.
+
 ## Local UI tests
 
 The Playwright suite mocks the native API and checks ZIP encryption, SFO geometry recovery, and import success/error reporting. Run it locally with Node.js 18 or newer:
@@ -91,16 +97,16 @@ Supported destinations:
 - `google_drive` with `"mode": "browser"`: the browser fetches the backup ZIP from the PS5 and uploads it to Google Drive. Use service-account auth for Shared Drives, or Browser OAuth Token auth for normal personal My Drive folders.
 - `google_drive` with `"mode": "direct"`: configurable, but disabled in this payload build because the PS5 SDK image exposes `libSceSsl.so` without public SSL headers for a safe HTTPS implementation.
 
-The legacy top-level `provider` field still works, but `backup_targets` can enable multiple destinations at once. Manual and auto title backups package one encrypted/restorable ZIP under `/data/garlic/tmp`, then distribute that same ZIP to every enabled PS5-side destination (`local`, `usb`, `ftp`). Google Drive browser mode remains a browser/queue destination.
+The legacy top-level `provider` field still works, but `backup_targets` can enable multiple destinations at once. Manual title backups package one encrypted/restorable ZIP for the selected profile. Automatic title backups package one ZIP per PS4/PS5 console profile. Each archive is staged under `/data/garlic/tmp` and sent to the enabled destinations.
 
 ### Backup retention (`keep_last`)
 
-Every backup writes a new timestamped ZIP (`<target>/<TitleID>/<user|all>/<YYYYMMDD-HHMMSS>_<rest>.zip`), so old backups pile up. Set `backup_targets.keep_last` (Settings -> Backup Destinations -> "Keep last N backups per title") to limit this:
+Every backup writes a new timestamped ZIP (`<target>/<TitleID>/<ProfileNickname>/<YYYYMMDD-HHMMSS>_<rest>.zip`), so old backups pile up. Set `backup_targets.keep_last` (Settings -> Backup Destinations -> "Keep last N backups per title") to limit this:
 
 - `0` (default): keep everything, same as before.
 - `N` (1-1000): after a ZIP is written successfully to the `local` or `usb` target, only the N newest ZIPs of the same series stay in that folder; older ones are deleted and each deletion is logged.
 
-A series is every file in the same folder named `<YYYYMMDD-HHMMSS>_<rest>` with the same `<rest>` as the new file (same title, same user/`all`, same save). Files with other names, `.tmp` files and folders are never touched. The ZIP that was just written is always kept, even if a file with a newer timestamp exists (for example after a clock change); it counts as one of the N. FTP and Google Drive are not pruned. If a POST to `/api/settings/cloud` leaves out `keep_last`, the stored value is kept.
+A series is every file in the same folder named `<YYYYMMDD-HHMMSS>_<rest>` with the same `<rest>` as the new file (same title, profile, and backup type or save). Files with other names, `.tmp` files and folders are never touched. The ZIP that was just written is always kept, even if a file with a newer timestamp exists (for example after a clock change); it counts as one of the N. FTP and Google Drive are not pruned. If a POST to `/api/settings/cloud` leaves out `keep_last`, the stored value is kept.
 
 For Google Drive browser mode, the Drive folder ID is required. Folder names like `ps5_saves` are not accepted as IDs. Service accounts do not have storage quota in normal My Drive folders, so they can only upload to Shared Drives or Workspace delegated drives. For a personal My Drive folder, select Browser OAuth Token in Settings and paste a Drive-scoped access token. Settings -> Test Drive Access verifies the selected auth can see and upload to the folder.
 
@@ -108,9 +114,9 @@ When `auto_backup.enabled` is true, Garlic SaveMgr starts a watcher thread. It p
 
 Auto upload behavior:
 
-- FTP uploads immediately from the PS5 using the same encrypted/restorable title ZIP as Cloud Backup All.
-- Local and USB targets write immediately from the PS5 using the same encrypted/restorable title ZIP as Cloud Backup All. Files are written as `.tmp` first, then renamed to `.zip` when complete.
-- Google Drive browser mode writes pending ZIPs to `/data/garlic/cloud_queue/`. The Settings page polls the queue and uploads pending backups when the browser is open with valid Drive auth.
+- Local, USB, and FTP store each profile's ZIP under `<target>/<TitleID>/<ProfileNickname>/`, for example `PPSA01234/Player-One/`. Garlic reads the nickname from the local console profile. If the nickname is missing, it uses `User~<UserID>`. If nicknames collide or a name is reserved, Garlic appends the local ID to the folder name. Local and USB write `.tmp` files first, then rename them when complete. Retention applies separately inside each profile's folder.
+- Google Drive browser mode writes pending ZIPs to `/data/garlic/cloud_queue/`. When the Settings page is open with valid Drive auth, it uploads each profile's ZIP to `<configured Drive folder>/<TitleID>/<ProfileNickname>/`, creating folders as needed.
+- Existing archives in `all` and legacy pending Drive backups remain accessible in their existing layouts.
 - Google Drive direct mode remains unsupported, but can still queue browser uploads when `queue_for_browser_drive` is true.
 
 The manual API endpoints are:
@@ -118,17 +124,17 @@ The manual API endpoints are:
 - `GET /api/settings/cloud`
 - `POST /api/settings/cloud`
 - `GET /api/cloud/status`
-- `GET /api/cloud/upload?idx=N&mode=enc`
-- `GET /api/cloud/upload_title?id=<title_id>&mode=enc`
-- `GET /api/cloud/package?idx=N`
-- `GET /api/cloud/package_title?id=<title_id>`
+- `GET /api/cloud/upload?idx=N&uid=<hex>&mode=enc`
+- `GET /api/cloud/upload_title?id=<title_id>&uid=<hex>&mode=enc`
+- `GET /api/cloud/package?idx=N&uid=<hex>`
+- `GET /api/cloud/package_title?id=<title_id>&uid=<hex>`
 - `GET /api/cloud/auto_status`
 - `POST /api/cloud/auto_scan`
 - `GET /api/cloud/queue`
 - `GET /api/cloud/queue_download?id=<queue_id>`
 - `POST /api/cloud/queue_done?id=<queue_id>`
 
-If `watch_titles` is non-empty, manual cloud uploads are limited to those title IDs. FTP `use_tls` still fails with a clear error instead of silently downgrading.
+Title requests without a profile can use a title with only one owner. Deletion requires an explicit profile. If `watch_titles` is non-empty, manual cloud uploads are limited to those title IDs. FTP `use_tls` still fails with a clear error instead of silently downgrading.
 
 ## Quick Setup: Local FTP Server (Windows & Docker)
 

@@ -235,19 +235,26 @@
      return NULL;
  }
 
+ /* Read the nickname already stored for the console profile. */
+ static int read_local_username(const char *uid, char username[17]) {
+     char path[MAX_PATH_LEN];
+     snprintf(path, sizeof(path), "/user/home/%s/username.dat", uid);
+     username[0] = 0;
+     int fd = open(path, O_RDONLY);
+     if (fd < 0) return -1;
+     ssize_t bytes;
+     do {
+         bytes = read(fd, username, 16);
+     } while (bytes < 0 && errno == EINTR);
+     close(fd);
+     username[bytes > 0 ? bytes : 0] = 0;
+     return username[0] ? 0 : -1;
+ }
+
  /* ── Account ID lookup via registry ─────────────────────────────── */
  static int get_account_id_for_user(const char *uid_hex, uint64_t *account_id) {
-     /* Read username from /user/home/<uid>/username.dat */
-     char upath[MAX_PATH_LEN];
-     snprintf(upath, sizeof(upath), "/user/home/%s/username.dat", uid_hex);
-     char username[17] = {0};
-     int fd = open(upath, O_RDONLY);
-     if (fd >= 0) {
-         read(fd, username, 16);
-         username[16] = 0;
-         close(fd);
-     }
-     if (!username[0]) return -1;
+     char username[17];
+     if (read_local_username(uid_hex, username) < 0) return -1;
 
      /* Iterate registry accounts 1-16, match by name */
      for (int i = 1; i <= 16; i++) {
@@ -866,14 +873,6 @@
      pthread_mutex_unlock(&g_cloud_mtx);return 0;
  }
 
- static void cloud_set_progress(int progress, const char *remote) {
-     pthread_mutex_lock(&g_cloud_mtx);
-     g_cloud_state.progress = progress;
-     if (remote && remote[0])
-         snprintf(g_cloud_state.last_remote, sizeof(g_cloud_state.last_remote), "%s", remote);
-     pthread_mutex_unlock(&g_cloud_mtx);
- }
-
 static void cloud_set_step(int progress, const char *active, const char *remote) {
     pthread_mutex_lock(&g_cloud_mtx);
     g_cloud_state.progress = progress;
@@ -916,6 +915,70 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          }
      }
      dst[n] = 0;
+ }
+
+ /* Profile and title selectors use their literal IDs from the save inventory. */
+ static int request_id(const char *url, const char *key, char *out, size_t cap) {
+     out[0] = 0;
+     const char *p = strchr(url, '?');
+     size_t key_len = strlen(key);
+     while (p) {
+         p++;
+         const char *end = strchr(p, '&');
+         size_t len = end ? (size_t)(end - p) : strlen(p);
+         if (len >= key_len + 1 && p[key_len] == '=' && !strncmp(p, key, key_len)) {
+             size_t value_len = len - key_len - 1;
+             if (!value_len || value_len >= cap) return -1;
+             memcpy(out, p + key_len + 1, value_len);
+             out[value_len] = 0;
+             return 1;
+         }
+         p = end;
+     }
+     return 0;
+ }
+
+ static int valid_profile_id(const char *uid) {
+     size_t len = strlen(uid);
+     return len > 0 && len <= 8 && strspn(uid, "0123456789abcdefABCDEF") == len;
+ }
+
+ static int system_title_save(const save_entry_t *save, const char *title, const char *uid) {
+     return !save->is_usb && !strcmp(save->title_id, title) && !strcmp(save->user_id, uid);
+ }
+
+ /* Compatibility for older clients applies when a title has exactly one owner. */
+ static int title_profile(const char *title, char uid[16], char *err, size_t err_sz) {
+     if (!uid[0]) {
+         for (int i = 0; i < g_save_count; i++) {
+             const save_entry_t *save = &g_saves[i];
+             if (save->is_usb || strcmp(save->title_id, title) || !valid_profile_id(save->user_id))
+                 continue;
+             if (uid[0] && strcmp(uid, save->user_id)) {
+                 snprintf(err, err_sz, "Select a profile for this title");
+                 return -1;
+             }
+             snprintf(uid, 16, "%s", save->user_id);
+         }
+     }
+     for (int i = 0; i < g_save_count; i++)
+         if (system_title_save(&g_saves[i], title, uid)) return 0;
+     snprintf(err, err_sz, "No system saves found for this title and profile");
+     return -1;
+ }
+
+ /* The browser sends the selected profile with every indexed save request. */
+ static int selected_save(const char *url) {
+     char index[16], uid[16];
+     if (request_id(url, "idx", index, sizeof(index)) != 1 ||
+         strspn(index, "0123456789") != strlen(index)) return -1;
+     unsigned long idx = strtoul(index, NULL, 10);
+     if (idx >= (unsigned long)g_save_count) return -1;
+     int has_uid = request_id(url, "uid", uid, sizeof(uid));
+     if (has_uid < 0 || (has_uid && !valid_profile_id(uid))) return -1;
+     const save_entry_t *save = &g_saves[idx];
+     if (has_uid && strcmp(uid, save->user_id) && (!save->is_usb || save->user_id[0])) return -1;
+     return (int)idx;
  }
 
  static void sanitize_filename(char *s) {
@@ -1366,16 +1429,17 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
  }
  static int parse_sfo(const char *path, sfo_info_t *info);
 
- static void scan_usb_saves(const char *garlic_path) {
+ static void scan_usb_saves(const char *garlic_path, const char *uid) {
      DIR *d = opendir(garlic_path);
      if (!d) return;
      struct dirent *ent;
      while ((ent = readdir(d))) {
-         if (ent->d_name[0] == '.') continue;
+         if (ent->d_name[0] == '.' || !strcasecmp(ent->d_name, "Profiles") ||
+             (uid[0] && !strcasecmp(ent->d_name, "Decrypted"))) continue;
          char title_path[MAX_PATH_LEN];
          snprintf(title_path, sizeof(title_path), "%s/%s", garlic_path, ent->d_name);
          struct stat st;
-         if (stat(title_path, &st) < 0 || !S_ISDIR(st.st_mode)) continue;
+         if (lstat(title_path, &st) < 0 || !S_ISDIR(st.st_mode)) continue;
 
          DIR *td = opendir(title_path);
          if (!td) continue;
@@ -1388,7 +1452,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
              char filepath[MAX_PATH_LEN];
              snprintf(filepath, sizeof(filepath), "%s/%s", title_path, se->d_name);
              struct stat fst;
-             if (stat(filepath, &fst) < 0) continue;
+             if (lstat(filepath, &fst) < 0) continue;
              if (!S_ISREG(fst.st_mode) && !S_ISDIR(fst.st_mode)) continue;
 
              save_entry_t *s = save_alloc();
@@ -1398,7 +1462,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
              snprintf(s->save_name, sizeof(s->save_name), "%s", se->d_name);
              snprintf(s->dir_name, sizeof(s->dir_name), "%s_%s", ent->d_name, se->d_name);
              s->is_backup = (strncmp(se->d_name, "sdimg_sce_bu_", 13) == 0);
-             s->user_id[0] = 0;
+             snprintf(s->user_id, sizeof(s->user_id), "%s", uid);
              s->is_usb = 1;
              s->is_ps4 = 0;
              if (S_ISREG(fst.st_mode)) {
@@ -1447,7 +1511,21 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      for (int u = 0; u < 8; u++) {
          char usb_path[MAX_PATH_LEN];
          snprintf(usb_path, sizeof(usb_path), "/mnt/usb%d/PS5/SAVEDATA/GARLIC", u);
-         scan_usb_saves(usb_path);
+         scan_usb_saves(usb_path, "");
+         snprintf(usb_path, sizeof(usb_path), "/mnt/usb%d/PS5/SAVEDATA/GARLIC/Profiles", u);
+         DIR *profiles = opendir(usb_path);
+         if (!profiles) continue;
+         struct dirent *entry;
+         while ((entry = readdir(profiles))) {
+             const char *uid = strrchr(entry->d_name, '~');
+             if (!uid || !valid_profile_id(++uid)) continue;
+             char path[MAX_PATH_LEN];
+             snprintf(path, sizeof(path), "%s/%s", usb_path, entry->d_name);
+             scan_usb_saves(path, uid);
+             snprintf(path, sizeof(path), "%s/%s/Decrypted", usb_path, entry->d_name);
+             scan_usb_saves(path, uid);
+         }
+         closedir(profiles);
      }
 
  }
@@ -1462,7 +1540,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          char fp[MAX_PATH_LEN];
          snprintf(fp, sizeof(fp), "%s/%s", path, ent->d_name);
          struct stat st;
-         if (stat(fp, &st) < 0) continue;
+         if (lstat(fp, &st) < 0) continue;
          if (S_ISDIR(st.st_mode)) {
              delete_recursive(fp);
              rmdir(fp);
@@ -1471,6 +1549,51 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          }
      }
      closedir(d);
+ }
+
+ static int delete_profile_save(const save_entry_t *save) {
+     struct stat st;
+     if (lstat(save->path, &st) < 0) return -1;
+     if (save->is_usb && S_ISDIR(st.st_mode)) {
+         delete_recursive(save->path);
+         if (rmdir(save->path) < 0) return -1;
+     } else if (unlink(save->path) < 0) {
+         return -1;
+     }
+
+     char dir[MAX_PATH_LEN];
+     snprintf(dir, sizeof(dir), "%s", save->path);
+     char *slash = strrchr(dir, '/');
+     if (!slash) return 0;
+     *slash = 0;
+     if (strncmp(save->save_name, "sdimg_", 6) == 0) {
+         const char *name = save->save_name + 6;
+         if (save->is_ps4) {
+             char key[MAX_PATH_LEN];
+             snprintf(key, sizeof(key), "%s/%s.bin", dir, name);
+             if (unlink(key) < 0 && errno != ENOENT)
+                 logprintf("[GarlicMgr] Could not delete PS4 key at %s: %s\n", key, strerror(errno));
+         }
+         if (!save->is_usb) {
+             char path[MAX_PATH_LEN];
+             snprintf(path, sizeof(path), "/system_data/%s/%s/db/user/savedata.db",
+                      save->is_ps4 ? "savedata" : "savedata_prospero", save->user_id);
+             sqlite3 *db = NULL;
+             sqlite3_stmt *stmt = NULL;
+             if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK &&
+                 sqlite3_prepare_v2(db, "DELETE FROM savedata WHERE title_id=? AND dir_name=?",
+                                    -1, &stmt, NULL) == SQLITE_OK) {
+                 sqlite3_bind_text(stmt, 1, save->title_id, -1, SQLITE_STATIC);
+                 sqlite3_bind_text(stmt, 2, name, -1, SQLITE_STATIC);
+                 if (sqlite3_step(stmt) != SQLITE_DONE)
+                     logprintf("[GarlicMgr] Could not delete save DB row: %s\n", sqlite3_errmsg(db));
+             }
+             sqlite3_finalize(stmt);
+             if (db) sqlite3_close(db);
+         }
+     }
+     rmdir(dir);
+     return 0;
  }
 
  /* ── Copy file helper ───────────────────────────────────────────── */
@@ -3210,6 +3333,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      int auto_job;
      save_entry_t save;
      char title_id[32];
+     char uid[16];
  } cloud_job_args_t;
 
  static int cloud_start_job(cloud_job_args_t *job, char *err, size_t err_sz);
@@ -3412,12 +3536,26 @@ static void cloud_prune_backup_series(const char *written_path, int keep_last) {
 }
 
 static int cloud_queue_staged_zip(const char *stage_path, const char *filename,
-                                  char *err, size_t err_sz) {
+                                  const char *profile_folder, char *err, size_t err_sz) {
     mkdir("/data", 0777);
     mkdir("/data/garlic", 0777);
     mkdir(CLOUD_QUEUE_DIR, 0777);
     char path[MAX_PATH_LEN];
-    snprintf(path, sizeof(path), "%s/%s", CLOUD_QUEUE_DIR, filename);
+    if (profile_folder) {
+        /* Keep the display name out of the flat queue ID and HTTP attachment name. */
+        static const char hex[] = "0123456789abcdef";
+        char encoded[80];
+        size_t used = 0;
+        for (const unsigned char *p = (const unsigned char *)profile_folder; *p; p++) {
+            encoded[used++] = hex[*p >> 4];
+            encoded[used++] = hex[*p & 15];
+        }
+        encoded[used] = 0;
+        snprintf(path, sizeof(path), "%s/%.*s@%s.zip", CLOUD_QUEUE_DIR,
+                 (int)strlen(filename) - 4, filename, encoded);
+    } else {
+        snprintf(path, sizeof(path), "%s/%s", CLOUD_QUEUE_DIR, filename);
+    }
     return cloud_copy_file_atomic(stage_path, path, err, err_sz);
 }
 
@@ -3589,7 +3727,8 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      closedir(d);
  }
 
- static int cloud_collect_title_files(const char *title_id, zip_file_t **out_files,
+ /* An empty UID selects emulator files. Other values select a local console profile. */
+ static int cloud_collect_title_files(const char *title_id, const char *uid, zip_file_t **out_files,
                                       char ***out_names, char ***out_allocs,
                                       int *out_nfiles, int *out_nallocs,
                                       char *err, size_t err_sz) {
@@ -3612,14 +3751,21 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
 
      int nfiles = 0, nallocs = 0;
      for (int i = 0; i < g_save_count; i++) {
-         if (strcmp(g_saves[i].title_id, title_id) != 0 || g_saves[i].is_usb) continue;
+         if (g_saves[i].is_usb || strcmp(g_saves[i].title_id, title_id) != 0 ||
+             strcmp(g_saves[i].user_id, uid) != 0) continue;
          struct stat fst;
          if (stat(g_saves[i].path, &fst) < 0 || !S_ISREG(fst.st_mode)) continue;
 
+         char *path = strdup(g_saves[i].path);
          names[nfiles] = malloc(512);
-         if (!names[nfiles]) continue;
+         if (!path || !names[nfiles]) {
+             free(path);
+             free(names[nfiles]);
+             goto no_memory;
+         }
+         allocs[nallocs++] = path;
          snprintf(names[nfiles], 512, "%s/%s", title_id, g_saves[i].save_name);
-         zfiles[nfiles].path = g_saves[i].path;
+         zfiles[nfiles].path = path;
          zfiles[nfiles].name = names[nfiles];
          nfiles++;
 
@@ -3631,11 +3777,11 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              char *sl = strrchr(dir, '/');
              if (sl) *(sl + 1) = 0;
              char *bin_path = malloc(MAX_PATH_LEN);
-             if (!bin_path) continue;
+             if (!bin_path) goto no_memory;
              snprintf(bin_path, MAX_PATH_LEN, "%s%s.bin", dir, savename);
              if (stat(bin_path, &fst) == 0 && S_ISREG(fst.st_mode)) {
                  names[nfiles] = malloc(512);
-                 if (!names[nfiles]) { free(bin_path); continue; }
+                 if (!names[nfiles]) { free(bin_path); goto no_memory; }
                  snprintf(names[nfiles], 512, "%s/%s.bin", title_id, savename);
                  zfiles[nfiles].path = bin_path;
                  zfiles[nfiles].name = names[nfiles];
@@ -3646,7 +3792,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              }
          }
      }
-     if (pe_is_title(title_id))
+     if (pe_is_title(title_id) && !uid[0])
          pe_collect_files(title_id, PE_SAVE_ROOT, "", PE_SAVE_DEPTH, &zfiles, &names, &allocs,
                           &nfiles, &nallocs, &cap);
 
@@ -3662,6 +3808,13 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      *out_nfiles = nfiles;
      *out_nallocs = nallocs;
      return 0;
+
+ no_memory:
+     for (int i = 0; i < nfiles; i++) free(names[i]);
+     for (int i = 0; i < nallocs; i++) free(allocs[i]);
+     free(zfiles); free(names); free(allocs);
+     snprintf(err, err_sz, "Out of memory");
+     return -1;
  }
 
  static void cloud_free_title_files(char **names, char **allocs, int nfiles, int nallocs,
@@ -3687,52 +3840,6 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          return -1;
      }
      return 0;
- }
-
- static int cloud_package_single(int idx, char *iobuf, mem_buf_t *out,
-                                 char *filename, size_t filename_sz,
-                                 char *err, size_t err_sz) {
-     scan_saves();
-     if (idx < 0 || idx >= g_save_count || g_saves[idx].is_usb) {
-         snprintf(err, err_sz, "Invalid system save index");
-         return -1;
-     }
-     save_entry_t *s = &g_saves[idx];
-     zip_file_t files[2];
-     char names[2][512];
-     char bin_path[MAX_PATH_LEN] = {0};
-     int nfiles = 0;
-     if (cloud_build_single_files(s, files, names, bin_path, &nfiles) < 0) {
-         snprintf(err, err_sz, "Cannot read save file");
-         return -1;
-     }
-     char stamp[32], safe_save[128];
-     cloud_timestamp(stamp, sizeof(stamp));
-     snprintf(safe_save, sizeof(safe_save), "%s", s->save_name);
-     sanitize_filename(safe_save);
-     snprintf(filename, filename_sz, "%s_%s_%s_enc.zip", stamp, s->title_id, safe_save);
-     sanitize_filename(filename);
-     return cloud_zip_files_to_memory(files, nfiles, iobuf, out, err, err_sz);
- }
-
- static int cloud_package_title(const char *title_id, char *iobuf, mem_buf_t *out,
-                                char *filename, size_t filename_sz,
-                                char *err, size_t err_sz) {
-     scan_saves();
-     zip_file_t *zfiles = NULL;
-     char **names = NULL, **allocs = NULL;
-     int nfiles = 0, nallocs = 0;
-     if (cloud_collect_title_files(title_id, &zfiles, &names, &allocs,
-                                   &nfiles, &nallocs, err, err_sz) < 0) {
-         return -1;
-     }
-     char stamp[32];
-     cloud_timestamp(stamp, sizeof(stamp));
-     snprintf(filename, filename_sz, "%s_%s_all_enc.zip", stamp, title_id);
-     sanitize_filename(filename);
-     int ret = cloud_zip_files_to_memory(zfiles, nfiles, iobuf, out, err, err_sz);
-     cloud_free_title_files(names, allocs, nfiles, nallocs, zfiles);
-     return ret;
  }
 
  typedef struct {
@@ -3959,272 +4066,405 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      pthread_attr_destroy(&attr);
  }
 
- static void *cloud_upload_thread(void *arg) {
-     cloud_job_args_t *job = (cloud_job_args_t *)arg;
-     char err[256] = {0};
-     char remote_dir[768] = {0};
-     char remote_name[256] = {0};
-     char remote_full[1024] = {0};
-     cloud_config_t cfg;
+ typedef struct {
+     char uid[sizeof(((save_entry_t *)0)->user_id)];
+     char folder[40];
+     int needs_suffix;
+ } backup_profile_t;
 
-     if (cloud_load_config(&cfg, err, sizeof(err)) < 0) {
-         cloud_set_done(0, err, NULL);
-         free(job);
-         return NULL;
+ static void backup_profile_folder(const char *uid, char folder[40]) {
+     char nickname[17];
+     if (read_local_username(uid, nickname) < 0) {
+         folder[0] = 0;
+         return;
      }
-     if (!cfg.enabled) {
-         cloud_set_done(0, "Cloud backup is disabled in config", NULL);
-         free(job);
-         return NULL;
+     sanitize_filename(nickname);
+     for (char *p = nickname; *p; p++) {
+         unsigned char c = (unsigned char)*p;
+         if (c < 32 || c == 127 || c == '~') *p = '_';
      }
-     char *iobuf = malloc(BUF_SIZE);
-     if (!iobuf) {
-         cloud_set_done(0, "Out of memory", NULL);
-         free(job);
-         return NULL;
-     }
+     size_t len = strlen(nickname);
+     while (len && (nickname[len - 1] == '.' || nickname[len - 1] == ' '))
+         nickname[--len] = 0;
+     const char *name = nickname;
+     while (*name == ' ') name++;
+     snprintf(folder, 40, "%s", name);
+ }
 
-     pthread_mutex_lock(&g_mtx);
-     if (g_mounted) unmount_save();
+ static int backup_reserved_folder(const char *name) {
+     static const char *const reserved[] = {"all", "system", "CON", "PRN", "AUX", "NUL"};
+     size_t len = strcspn(name, ".");
+     for (size_t i = 0; i < sizeof(reserved) / sizeof(*reserved); i++)
+         if (strlen(reserved[i]) == len && strncasecmp(name, reserved[i], len) == 0) return 1;
+     return len == 4 && (strncasecmp(name, "COM", 3) == 0 || strncasecmp(name, "LPT", 3) == 0) &&
+            name[3] >= '1' && name[3] <= '9';
+ }
+
+ /* Called with g_mtx held. The caller owns the list across subsequent scans. */
+ static int cloud_auto_profiles(const char *title_id, backup_profile_t **out) {
+     backup_profile_t *profiles = calloc((size_t)g_save_count + 1, sizeof(*profiles));
+     *out = profiles;
+     if (!profiles) return -1;
+     int count = 0;
+     for (int i = 0; i < g_save_count; i++) {
+         const save_entry_t *save = &g_saves[i];
+         if (save->is_usb || !save->user_id[0] || strcmp(save->title_id, title_id) != 0)
+             continue;
+         int existing = 0;
+         while (existing < count && strcmp(profiles[existing].uid, save->user_id) != 0) existing++;
+         if (existing < count) continue;
+
+         backup_profile_t *profile = &profiles[count++];
+         snprintf(profile->uid, sizeof(profile->uid), "%s", save->user_id);
+         backup_profile_folder(profile->uid, profile->folder);
+         if (profile->folder[0]) {
+             profile->needs_suffix = backup_reserved_folder(profile->folder);
+             for (int j = 0; j < existing; j++) {
+                 if (strcasecmp(profiles[j].folder, profile->folder) != 0) continue;
+                 profiles[j].needs_suffix = 1;
+                 profile->needs_suffix = 1;
+             }
+         }
+     }
+     for (int i = 0; i < count; i++) {
+         backup_profile_t *profile = &profiles[i];
+         if (!profile->folder[0]) {
+             snprintf(profile->folder, sizeof(profile->folder), "User~%s", profile->uid);
+         } else if (profile->needs_suffix) {
+             if (backup_reserved_folder(profile->folder)) {
+                 /* A device name remains reserved when followed by an extension. */
+                 char *dot = strchr(profile->folder, '.');
+                 if (dot) *dot = '_';
+             }
+             size_t len = strlen(profile->folder);
+             snprintf(profile->folder + len, sizeof(profile->folder) - len, "~%s", profile->uid);
+         }
+     }
+     if (pe_is_title(title_id)) {
+         uint64_t sig = 0;
+         pe_signature(PE_SAVE_ROOT, "", PE_SAVE_DEPTH, &sig);
+         if (sig) count++;
+     }
+     return count;
+ }
+
+ static void cloud_profile_folder(const char *title, const char *uid, char folder[40]) {
+     backup_profile_t *profiles = NULL;
+     int count = cloud_auto_profiles(title, &profiles);
+     snprintf(folder, 40, "User~%s", uid);
+     for (int i = 0; i < count; i++) {
+         if (strcmp(profiles[i].uid, uid)) continue;
+         snprintf(folder, 40, "%s", profiles[i].folder);
+         break;
+     }
+     free(profiles);
+ }
+
+ static void manual_usb_title_dir(char *out, size_t out_sz, int usb, const char *title, const char *uid,
+                                  int decrypted) {
+     if (uid[0]) {
+         char folder[40];
+         backup_profile_folder(uid, folder);
+         snprintf(out, out_sz, "/mnt/usb%d/PS5/SAVEDATA/GARLIC/Profiles/%s~%s%s/%s",
+                  usb, folder[0] ? folder : "User", uid, decrypted ? "/Decrypted" : "", title);
+     } else {
+         snprintf(out, out_sz, "/mnt/usb%d/PS5/SAVEDATA/GARLIC/%s", usb, title);
+     }
+ }
+
+ static int cloud_package_single(const char *url, char *iobuf, mem_buf_t *out,
+                                 char *filename, size_t filename_sz, char folder[40],
+                                 char *err, size_t err_sz) {
      scan_saves();
-     cloud_set_progress(10, NULL);
+     int idx = selected_save(url);
+     if (idx < 0 || g_saves[idx].is_usb) {
+         snprintf(err, err_sz, "Invalid system save index");
+         return -1;
+     }
+     save_entry_t *s = &g_saves[idx];
+     zip_file_t files[2];
+     char names[2][512];
+     char bin_path[MAX_PATH_LEN] = {0};
+     int nfiles = 0;
+     if (cloud_build_single_files(s, files, names, bin_path, &nfiles) < 0) {
+         snprintf(err, err_sz, "Cannot read save file");
+         return -1;
+     }
+     char stamp[32], safe_save[128];
+     cloud_timestamp(stamp, sizeof(stamp));
+     snprintf(safe_save, sizeof(safe_save), "%s", s->save_name);
+     sanitize_filename(safe_save);
+     snprintf(filename, filename_sz, "%s_%s_%s_%s_enc.zip", stamp, s->title_id, s->user_id, safe_save);
+     sanitize_filename(filename);
+     cloud_profile_folder(s->title_id, s->user_id, folder);
+     return cloud_zip_files_to_memory(files, nfiles, iobuf, out, err, err_sz);
+ }
 
-     int ret = -1;
-     int mtx_locked = 1;
-     zip_file_t *upload_files = NULL;
-     int upload_nfiles = 0;
+ static int cloud_package_title(const char *title_id, char uid[16], char *iobuf, mem_buf_t *out,
+                                char *filename, size_t filename_sz, char folder[40],
+                                char *err, size_t err_sz) {
+     scan_saves();
+     if (title_profile(title_id, uid, err, err_sz) < 0) return -1;
      zip_file_t *zfiles = NULL;
      char **names = NULL, **allocs = NULL;
      int nfiles = 0, nallocs = 0;
-     char **path_copies = NULL;
-     int path_copy_count = 0;
-     zip_file_t files[2];
-     char file_names[2][512];
-     char bin_path[MAX_PATH_LEN] = {0};
-
-     if (job->is_title) {
-         if (!cloud_title_is_watched(&cfg, job->title_id)) {
-             snprintf(err, sizeof(err), "Title %s is not in watch_titles", job->title_id);
-         } else if (cloud_collect_title_files(job->title_id, &zfiles, &names, &allocs,
-                                               &nfiles, &nallocs, err, sizeof(err)) == 0) {
-             char stamp[32];
-             cloud_timestamp(stamp, sizeof(stamp));
-             cloud_remote_dir(&cfg, job->title_id, "all", remote_dir, sizeof(remote_dir));
-             snprintf(remote_name, sizeof(remote_name), "%s_%s_all_enc.zip", stamp, job->title_id);
-             sanitize_filename(remote_name);
-             snprintf(remote_full, sizeof(remote_full), "%s/%s", remote_dir, remote_name);
-             cloud_set_progress(25, remote_full);
-             path_copies = calloc((size_t)nfiles, sizeof(char *));
-             if (!path_copies) {
-                 snprintf(err, sizeof(err), "Out of memory");
-             } else {
-                 for (int i = 0; i < nfiles; i++) {
-                     path_copies[i] = strdup(zfiles[i].path);
-                     if (!path_copies[i]) {
-                         snprintf(err, sizeof(err), "Out of memory");
-                         break;
-                     }
-                     zfiles[i].path = path_copies[i];
-                 }
-                 if (!err[0]) {
-                     upload_files = zfiles;
-                     upload_nfiles = nfiles;
-                     path_copy_count = nfiles;
-                 }
-             }
-         }
-     } else {
-         save_entry_t *s = NULL;
-         for (int i = 0; i < g_save_count; i++) {
-             if (!g_saves[i].is_usb &&
-                 strcmp(g_saves[i].path, job->save.path) == 0 &&
-                 strcmp(g_saves[i].title_id, job->save.title_id) == 0) {
-                 s = &g_saves[i];
-                 break;
-             }
-         }
-         if (!s) {
-             snprintf(err, sizeof(err), "Save no longer exists");
-         } else if (!cloud_title_is_watched(&cfg, s->title_id)) {
-             snprintf(err, sizeof(err), "Title %s is not in watch_titles", s->title_id);
-         } else if (cloud_build_single_files(&job->save, files, file_names, bin_path, &nfiles) == 0) {
-             char stamp[32], safe_save[128];
-             cloud_timestamp(stamp, sizeof(stamp));
-             snprintf(safe_save, sizeof(safe_save), "%s", s->save_name);
-             sanitize_filename(safe_save);
-             cloud_remote_dir(&cfg, s->title_id, s->user_id, remote_dir, sizeof(remote_dir));
-             snprintf(remote_name, sizeof(remote_name), "%s_%s_%s_enc.zip",
-                      stamp, s->title_id, safe_save);
-             sanitize_filename(remote_name);
-             snprintf(remote_full, sizeof(remote_full), "%s/%s", remote_dir, remote_name);
-             cloud_set_progress(25, remote_full);
-             upload_files = files;
-             upload_nfiles = nfiles;
-         } else {
-             snprintf(err, sizeof(err), "Cannot read save file");
-         }
+     if (cloud_collect_title_files(title_id, uid, &zfiles, &names, &allocs,
+                                   &nfiles, &nallocs, err, err_sz) < 0) {
+         return -1;
      }
+     char stamp[32];
+     cloud_timestamp(stamp, sizeof(stamp));
+     snprintf(filename, filename_sz, "%s_%s_%s_all_enc.zip", stamp, title_id, uid);
+     sanitize_filename(filename);
+     cloud_profile_folder(title_id, uid, folder);
+     int ret = cloud_zip_files_to_memory(zfiles, nfiles, iobuf, out, err, err_sz);
+     cloud_free_title_files(names, allocs, nfiles, nallocs, zfiles);
+     return ret;
+ }
 
-     if (mtx_locked) {
-         pthread_mutex_unlock(&g_mtx);
-         mtx_locked = 0;
-     }
+ /* Stage once and publish the same ZIP to each enabled destination. */
+ static int cloud_publish_backup(const cloud_config_t *cfg, const char *target_title,
+                             const char *target_user, const char *remote_name,
+                             const zip_file_t *files, int nfiles, char *iobuf,
+                             int auto_job, const char *profile_folder, int progress, int span,
+                             int *completed, int *attempted,
+                             char *result, size_t result_sz, char *err, size_t err_sz) {
+    char remote_dir[768], remote_full[1024];
+    cloud_remote_dir(cfg, target_title, target_user, remote_dir, sizeof(remote_dir));
+    snprintf(remote_full, sizeof(remote_full), "%s/%s", remote_dir, remote_name);
 
-    int final_success_count = 0, final_target_count = 0;
-    if (upload_files && upload_nfiles > 0 && !err[0]) {
-        int success_count = 0, fail_count = 0, target_done = 0;
-        int target_total = 0;
-        char target_path[MAX_PATH_LEN] = {0};
-        char stage_path[MAX_PATH_LEN] = {0};
-        char all_paths[1024] = {0};
-        char target_err[256] = {0};
-        char step_msg[128] = {0};
-        const char *target_title = job->is_title ? job->title_id : job->save.title_id;
-        const char *target_user = job->is_title ? "all" : job->save.user_id;
-        int drive_queue_enabled = job->auto_job && cfg.targets.drive_enabled &&
-                                  cfg.auto_backup.queue_for_browser_drive &&
-                                  job->is_title && strcmp(cfg.drive.mode, "browser") == 0;
-
-        if (cfg.targets.local.enabled) target_total++;
-        if (cfg.targets.usb.enabled) target_total++;
-        if (cfg.targets.ftp_enabled) target_total++;
-        if (drive_queue_enabled) target_total++;
-        final_target_count = target_total;
-
-        if (target_total <= 0) {
-            snprintf(err, sizeof(err), "No backup targets are enabled");
-            ret = -1;
-        } else {
-            cloud_set_step(30, "Packaging backup ZIP", remote_full);
-            if (cloud_stage_zip_file(remote_name, upload_files, upload_nfiles, iobuf,
-                                     stage_path, sizeof(stage_path), err, sizeof(err)) < 0) {
-                ret = -1;
-            }
-        }
-
-        if (stage_path[0] && cfg.targets.local.enabled) {
-            target_err[0] = 0;
-            target_done++;
-            int ok = cloud_copy_staged_zip_target(stage_path, cfg.targets.local.path,
-                                                  target_title, target_user, remote_name,
-                                                  target_path, sizeof(target_path),
-                                                  target_err, sizeof(target_err)) == 0;
-            if (ok) {
-                success_count++;
-                snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
-                         "%slocal:%s", all_paths[0] ? "; " : "", target_path);
-                cloud_prune_backup_series(target_path, cfg.targets.keep_last);
-            } else {
-                fail_count++;
-                snprintf(err + strlen(err), sizeof(err) - strlen(err), "%slocal: %s",
-                         err[0] ? "; " : "", target_err);
-            }
-            snprintf(step_msg, sizeof(step_msg), "Local backup %s (%d/%d)",
-                     ok ? "done" : "failed", target_done, target_total);
-            cloud_set_step(35 + (target_done * 60 / target_total), step_msg,
-                           ok ? target_path : remote_full);
-            notify("Garlic SaveMgr: %s", step_msg);
-        }
-
-        if (stage_path[0] && cfg.targets.usb.enabled) {
-            target_err[0] = 0;
-            target_done++;
-            int ok = cloud_copy_staged_zip_target(stage_path, cfg.targets.usb.path,
-                                                  target_title, target_user, remote_name,
-                                                  target_path, sizeof(target_path),
-                                                  target_err, sizeof(target_err)) == 0;
-            if (ok) {
-                success_count++;
-                snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
-                         "%susb:%s", all_paths[0] ? "; " : "", target_path);
-                cloud_prune_backup_series(target_path, cfg.targets.keep_last);
-            } else {
-                fail_count++;
-                snprintf(err + strlen(err), sizeof(err) - strlen(err), "%susb: %s",
-                         err[0] ? "; " : "", target_err);
-            }
-            snprintf(step_msg, sizeof(step_msg), "USB backup %s (%d/%d)",
-                     ok ? "done" : "failed", target_done, target_total);
-            cloud_set_step(35 + (target_done * 60 / target_total), step_msg,
-                           ok ? target_path : remote_full);
-            notify("Garlic SaveMgr: %s", step_msg);
-        }
-
-        if (stage_path[0] && cfg.targets.ftp_enabled) {
-            target_err[0] = 0;
-            target_done++;
-            int ok = cloud_upload_zip_file(&cfg, remote_dir, remote_name, stage_path,
-                                           iobuf, target_err, sizeof(target_err)) == 0;
-            if (ok) {
-                success_count++;
-                snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
-                         "%sftp:%s", all_paths[0] ? "; " : "", remote_full);
-            } else {
-                fail_count++;
-                snprintf(err + strlen(err), sizeof(err) - strlen(err), "%sftp: %s",
-                         err[0] ? "; " : "", target_err);
-            }
-            snprintf(step_msg, sizeof(step_msg), "FTP backup %s (%d/%d)",
-                     ok ? "done" : "failed", target_done, target_total);
-            cloud_set_step(35 + (target_done * 60 / target_total), step_msg, remote_full);
-            notify("Garlic SaveMgr: %s", step_msg);
-        }
-
-        if (stage_path[0] && drive_queue_enabled) {
-            target_err[0] = 0;
-            target_done++;
-            int ok = cloud_queue_staged_zip(stage_path, remote_name, target_err, sizeof(target_err)) == 0;
-            if (ok) {
-                success_count++;
-                snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
-                         "%sdrive_queue:%s", all_paths[0] ? "; " : "", remote_name);
-            } else {
-                fail_count++;
-                snprintf(err + strlen(err), sizeof(err) - strlen(err), "%sdrive_queue: %s",
-                         err[0] ? "; " : "", target_err);
-            }
-            snprintf(step_msg, sizeof(step_msg), "Drive queue %s (%d/%d)",
-                     ok ? "done" : "failed", target_done, target_total);
-            cloud_set_step(35 + (target_done * 60 / target_total), step_msg, remote_name);
-            notify("Garlic SaveMgr: %s", step_msg);
-        }
-
-        final_success_count = success_count;
-        if (success_count > 0) {
-            ret = 0;
-            snprintf(remote_full, sizeof(remote_full), "%d/%d targets complete: %s",
-                     success_count, target_total, all_paths);
-            if (fail_count > 0)
-                logprintf("[GarlicMgr] Cloud backup partial failures: %s\n", err);
-        } else if (target_total > 0) {
-            ret = -1;
-            if (!err[0]) snprintf(err, sizeof(err), "All backup targets failed");
-        }
-        if (stage_path[0]) unlink(stage_path);
+    char target_path[MAX_PATH_LEN], stage_path[MAX_PATH_LEN];
+    char all_paths[1024] = {0}, target_err[256], step_msg[128];
+    int success_count = 0, fail_count = 0, target_done = 0;
+    int drive_queue_enabled = auto_job && cfg->targets.drive_enabled &&
+                              cfg->auto_backup.queue_for_browser_drive &&
+                              strcmp(cfg->drive.mode, "browser") == 0;
+    int target_total = !!cfg->targets.local.enabled + !!cfg->targets.usb.enabled +
+                       !!cfg->targets.ftp_enabled + !!drive_queue_enabled;
+    *attempted += target_total;
+    if (!target_total) {
+        snprintf(err, err_sz, "No backup targets are enabled");
+        return -1;
     }
 
-     if (path_copies) {
-         for (int i = 0; i < path_copy_count; i++) free(path_copies[i]);
-         free(path_copies);
-     }
-     if (zfiles)
-         cloud_free_title_files(names, allocs, nfiles, nallocs, zfiles);
-     free(iobuf);
+    cloud_set_step(progress, "Packaging backup ZIP", remote_full);
+    if (cloud_stage_zip_file(remote_name, files, nfiles, iobuf,
+                             stage_path, sizeof(stage_path), err, err_sz) < 0)
+        return -1;
 
-     if (ret == 0) {
-         logprintf("[GarlicMgr] Cloud upload complete: %s\n", remote_full);
-        if (final_target_count > 0)
-            notify("Garlic SaveMgr: backup %d/%d done", final_success_count, final_target_count);
-        else
-            notify("Garlic SaveMgr: cloud backup complete");
-         cloud_set_done(1, NULL, remote_full);
+    if (cfg->targets.local.enabled) {
+        target_err[0] = 0;
+        target_done++;
+        int ok = cloud_copy_staged_zip_target(stage_path, cfg->targets.local.path,
+                                              target_title, target_user, remote_name,
+                                              target_path, sizeof(target_path),
+                                              target_err, sizeof(target_err)) == 0;
+        if (ok) {
+            success_count++;
+            snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
+                     "%slocal:%s", all_paths[0] ? "; " : "", target_path);
+            cloud_prune_backup_series(target_path, cfg->targets.keep_last);
+        } else {
+            fail_count++;
+            snprintf(err + strlen(err), err_sz - strlen(err), "%slocal: %s",
+                     err[0] ? "; " : "", target_err);
+        }
+        snprintf(step_msg, sizeof(step_msg), "Local backup %s (%d/%d)",
+                 ok ? "done" : "failed", target_done, target_total);
+        cloud_set_step(progress + (target_done * span / target_total), step_msg,
+                       ok ? target_path : remote_full);
+        if (!auto_job) notify("Garlic SaveMgr: %s", step_msg);
+    }
+
+    if (cfg->targets.usb.enabled) {
+        target_err[0] = 0;
+        target_done++;
+        int ok = cloud_copy_staged_zip_target(stage_path, cfg->targets.usb.path,
+                                              target_title, target_user, remote_name,
+                                              target_path, sizeof(target_path),
+                                              target_err, sizeof(target_err)) == 0;
+        if (ok) {
+            success_count++;
+            snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
+                     "%susb:%s", all_paths[0] ? "; " : "", target_path);
+            cloud_prune_backup_series(target_path, cfg->targets.keep_last);
+        } else {
+            fail_count++;
+            snprintf(err + strlen(err), err_sz - strlen(err), "%susb: %s",
+                     err[0] ? "; " : "", target_err);
+        }
+        snprintf(step_msg, sizeof(step_msg), "USB backup %s (%d/%d)",
+                 ok ? "done" : "failed", target_done, target_total);
+        cloud_set_step(progress + (target_done * span / target_total), step_msg,
+                       ok ? target_path : remote_full);
+        if (!auto_job) notify("Garlic SaveMgr: %s", step_msg);
+    }
+
+    if (cfg->targets.ftp_enabled) {
+        target_err[0] = 0;
+        target_done++;
+        int ok = cloud_upload_zip_file(cfg, remote_dir, remote_name, stage_path,
+                                       iobuf, target_err, sizeof(target_err)) == 0;
+        if (ok) {
+            success_count++;
+            snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
+                     "%sftp:%s", all_paths[0] ? "; " : "", remote_full);
+        } else {
+            fail_count++;
+            snprintf(err + strlen(err), err_sz - strlen(err), "%sftp: %s",
+                     err[0] ? "; " : "", target_err);
+        }
+        snprintf(step_msg, sizeof(step_msg), "FTP backup %s (%d/%d)",
+                 ok ? "done" : "failed", target_done, target_total);
+        cloud_set_step(progress + (target_done * span / target_total), step_msg, remote_full);
+        if (!auto_job) notify("Garlic SaveMgr: %s", step_msg);
+    }
+
+    if (drive_queue_enabled) {
+        target_err[0] = 0;
+        target_done++;
+        int ok = cloud_queue_staged_zip(stage_path, remote_name, profile_folder,
+                                        target_err, sizeof(target_err)) == 0;
+        if (ok) {
+            success_count++;
+            snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
+                     "%sdrive_queue:%s", all_paths[0] ? "; " : "", remote_name);
+        } else {
+            fail_count++;
+            snprintf(err + strlen(err), err_sz - strlen(err), "%sdrive_queue: %s",
+                     err[0] ? "; " : "", target_err);
+        }
+        snprintf(step_msg, sizeof(step_msg), "Drive queue %s (%d/%d)",
+                 ok ? "done" : "failed", target_done, target_total);
+        cloud_set_step(progress + (target_done * span / target_total), step_msg, remote_name);
+        if (!auto_job) notify("Garlic SaveMgr: %s", step_msg);
+    }
+
+    unlink(stage_path);
+    *completed += success_count;
+    snprintf(result, result_sz, "%d/%d targets complete: %s",
+             success_count, target_total, all_paths);
+    if (fail_count)
+        logprintf("[GarlicMgr] Cloud backup partial failures: %s\n", err);
+    return success_count ? 0 : -1;
+ }
+
+ static void *cloud_upload_thread(void *arg) {
+     cloud_job_args_t *job = arg;
+     const char *title_id = job->is_title ? job->title_id : job->save.title_id;
+     char err[256] = {0}, result[1024] = {0};
+     cloud_config_t cfg;
+     backup_profile_t *profiles = NULL;
+     char *iobuf = NULL;
+     int count = 1, saved = 0, completed = 0, attempted = 0;
+
+     if (cloud_load_config(&cfg, err, sizeof(err)) < 0) goto done;
+     if (!cfg.enabled) {
+         snprintf(err, sizeof(err), "Cloud backup is disabled in config");
+         goto done;
+     }
+     if (!cloud_title_is_watched(&cfg, title_id)) {
+         snprintf(err, sizeof(err), "Title %s is not in watch_titles", title_id);
+         goto done;
+     }
+     iobuf = malloc(BUF_SIZE);
+     if (!iobuf) {
+         snprintf(err, sizeof(err), "Out of memory");
+         goto done;
+     }
+
+     if (job->auto_job) {
+         pthread_mutex_lock(&g_mtx);
+         scan_saves();
+         count = cloud_auto_profiles(title_id, &profiles);
+         pthread_mutex_unlock(&g_mtx);
+         if (count < 1) {
+             snprintf(err, sizeof(err), "%s", count < 0 ? "Out of memory" :
+                      "No system saves found for this title");
+             goto done;
+         }
+     }
+
+     char stamp[32];
+     cloud_timestamp(stamp, sizeof(stamp));
+     for (int p = 0; p < count; p++) {
+         const char *uid = profiles ? profiles[p].uid : (job->is_title ? job->uid : job->save.user_id);
+         char manual_folder[40];
+         const char *folder = profiles ? profiles[p].folder : manual_folder;
+         const char *target_user = uid[0] ? folder : "all";
+         char archive_err[256] = {0}, filename[256];
+         zip_file_t single[2], *files = NULL;
+         char single_names[2][512], bin_path[MAX_PATH_LEN] = {0};
+         char **names = NULL, **allocs = NULL;
+         int nfiles = 0, nallocs = 0;
+
+         pthread_mutex_lock(&g_mtx);
+         if (p == 0 && g_mounted && unmount_save() < 0) {
+             pthread_mutex_unlock(&g_mtx);
+             snprintf(err, sizeof(err), "Cannot unmount the active save");
+             goto done;
+         }
+         scan_saves();
+         if (!profiles) cloud_profile_folder(title_id, uid, manual_folder);
+         if (job->is_title) {
+             cloud_collect_title_files(title_id, uid, &files, &names, &allocs,
+                                       &nfiles, &nallocs, archive_err, sizeof(archive_err));
+         } else {
+             for (int i = 0; i < g_save_count; i++) {
+                 const save_entry_t *save = &g_saves[i];
+                 if (save->is_usb || strcmp(save->path, job->save.path) ||
+                     strcmp(save->title_id, title_id)) continue;
+                 if (cloud_build_single_files(&job->save, single, single_names, bin_path, &nfiles) == 0)
+                     files = single;
+                 break;
+             }
+             if (!files) snprintf(archive_err, sizeof(archive_err), "Cannot read save file");
+         }
+         pthread_mutex_unlock(&g_mtx);
+
+         if (job->is_title) {
+             if (uid[0])
+                 snprintf(filename, sizeof(filename), "%s_%s_%s_%s_enc.zip", stamp,
+                          title_id, uid, job->auto_job ? "auto" : "all");
+             else
+                 snprintf(filename, sizeof(filename), "%s_%s_all_enc.zip", stamp, title_id);
+         } else {
+             char safe_save[128];
+             snprintf(safe_save, sizeof(safe_save), "%s", job->save.save_name);
+             sanitize_filename(safe_save);
+             snprintf(filename, sizeof(filename), "%s_%s_%s_%s_enc.zip", stamp, title_id, uid, safe_save);
+         }
+         sanitize_filename(filename);
+
+         int progress = 10 + p * 90 / count;
+         int span = 10 + (p + 1) * 90 / count - progress;
+         if (files && cloud_publish_backup(&cfg, title_id, target_user, filename,
+                                          files, nfiles, iobuf, job->auto_job, uid[0] ? folder : NULL, progress, span,
+                                          &completed, &attempted, result, sizeof(result),
+                                          archive_err, sizeof(archive_err)) == 0) {
+             saved++;
+         } else {
+             logprintf("[GarlicMgr] Backup failed for %s/%s: %s\n", title_id, target_user, archive_err);
+             if (!err[0])
+                 snprintf(err, sizeof(err), "%s/%s: %.190s", title_id, target_user, archive_err);
+         }
+         if (job->is_title) cloud_free_title_files(names, allocs, nfiles, nallocs, files);
+     }
+
+ done:
+     free(profiles);
+     free(iobuf);
+     if (count > 1)
+         snprintf(result, sizeof(result), "%d/%d archives saved, %d/%d targets complete",
+                  saved, count, completed, attempted);
+     if (saved > 0 && saved == count) {
+         logprintf("[GarlicMgr] Cloud upload complete: %s\n", result);
+         notify("Garlic SaveMgr: backup %d/%d done", completed, attempted);
+         cloud_set_done(1, NULL, result);
      } else {
          logprintf("[GarlicMgr] Cloud upload failed: %s\n", err);
-        if (final_target_count > 0)
-            notify("Garlic SaveMgr: backup %d/%d done", final_success_count, final_target_count);
-        else
-            notify("Garlic SaveMgr: cloud backup failed");
-         cloud_set_done(0, err[0] ? err : "Cloud upload failed", remote_full);
+         notify("Garlic SaveMgr: cloud backup failed");
+         cloud_set_done(0, err[0] ? err : "Cloud upload failed", result);
      }
      free(job);
      return NULL;
@@ -4733,17 +4973,22 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      http_json(sock, "{\"ok\":true}");
  }
 
- static void cloud_send_package_response(int sock, const char *filename, const mem_buf_t *pkg) {
-     char hdr[1024];
+ static void cloud_send_package_response(int sock, const char *filename, const char *folder, const mem_buf_t *pkg) {
+     char hdr[1024], encoded[120];
+     size_t used = 0;
+     for (const unsigned char *p = (const unsigned char *)folder; *p; p++)
+         used += snprintf(encoded + used, sizeof(encoded) - used, "%%%02X", *p);
+     encoded[used] = 0;
      int hlen = snprintf(hdr, sizeof(hdr),
          "HTTP/1.1 200 OK\r\n"
          "Content-Type: application/zip\r\n"
          "Content-Disposition: attachment; filename=\"%s\"\r\n"
          "Content-Length: %zu\r\n"
          "Access-Control-Allow-Origin: *\r\n"
-         "Access-Control-Expose-Headers: Content-Disposition\r\n"
+         "Access-Control-Expose-Headers: Content-Disposition, X-Garlic-Profile\r\n"
+         "X-Garlic-Profile: %s\r\n"
          "Connection: close\r\n\r\n",
-         filename, pkg->len);
+         filename, pkg->len, encoded);
      send(sock, hdr, hlen, 0);
      send_all_fd(sock, pkg->data, pkg->len);
  }
@@ -4892,6 +5137,23 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      return 1;
  }
 
+ static const char *cloud_queue_profile(const char *id, char folder[40]) {
+     folder[0] = 0;
+     const char *separator = strrchr(id, '@');
+     if (!separator) return NULL;
+     const char *encoded = separator + 1;
+     size_t len = strlen(encoded);
+     if (!len || len % 2 || len / 2 >= 40) return NULL;
+     for (size_t i = 0; i < len; i += 2) {
+         if (!isxdigit((unsigned char)encoded[i]) || !isxdigit((unsigned char)encoded[i + 1]))
+             return NULL;
+         char pair[3] = {encoded[i], encoded[i + 1], 0};
+         folder[i / 2] = (char)strtoul(pair, NULL, 16);
+     }
+     folder[len / 2] = 0;
+     return separator;
+ }
+
  static void cloud_send_queue(int sock) {
      DIR *d = opendir(CLOUD_QUEUE_DIR);
      char *json = malloc(64 * 1024);
@@ -4907,12 +5169,16 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              snprintf(path, sizeof(path), "%s/%s", CLOUD_QUEUE_DIR, ent->d_name);
              struct stat st;
              if (stat(path, &st) < 0) continue;
-             char id[256], escid[512];
+             char id[256], escid[512], escname[512], folder[40], profile[240];
              snprintf(id, sizeof(id), "%.*s", (int)(len - 4), ent->d_name);
              json_escape(id, escid, sizeof(escid));
+             const char *separator = cloud_queue_profile(id, folder);
+             json_escape(separator ? folder : "", profile, sizeof(profile));
+             if (separator) id[separator - id] = 0;
+             json_escape(id, escname, sizeof(escname));
              pos += snprintf(json + pos, 64 * 1024 - pos,
-                 "%s{\"id\":\"%s\",\"filename\":\"%s\",\"size\":%lld,\"mtime\":%lld}",
-                 first ? "" : ",", escid, escid, (long long)st.st_size, (long long)st.st_mtime);
+                 "%s{\"id\":\"%s\",\"filename\":\"%s\",\"profile_folder\":\"%s\",\"size\":%lld,\"mtime\":%lld}",
+                 first ? "" : ",", escid, escname, profile, (long long)st.st_size, (long long)st.st_mtime);
              first = 0;
          }
          closedir(d);
@@ -4931,6 +5197,10 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      if (stat(path, &st) < 0 || !S_ISREG(st.st_mode)) { http_json(sock, "{\"error\":\"Queue item not found\"}"); return; }
      int fd = open(path, O_RDONLY);
      if (fd < 0) { http_json(sock, "{\"error\":\"Cannot read queue item\"}"); return; }
+     char folder[40];
+     const char *separator = cloud_queue_profile(id, folder);
+     if (separator)
+         snprintf(filename, sizeof(filename), "%.*s.zip", (int)(separator - id), id);
      char hdr[1024];
      int hlen = snprintf(hdr, sizeof(hdr),
          "HTTP/1.1 200 OK\r\n"
@@ -4967,23 +5237,66 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
  /* ── Request handler ────────────────────────────────────────────── */
  static void handle_request_inner(int sock, char *iobuf, char *req, int n);
 
+ static int read_title_selection(int sock, const char *url, char title[32], char uid[16]) {
+     if (request_id(url, "id", title, 32) != 1 ||
+         strspn(title, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != strlen(title)) {
+         http_json(sock, "{\"error\":\"Invalid title ID\"}");
+         return 0;
+     }
+     int has_uid = request_id(url, "uid", uid, 16);
+     if (has_uid < 0 || (has_uid && !valid_profile_id(uid))) {
+         http_json(sock, "{\"error\":\"Invalid profile ID\"}");
+         return 0;
+     }
+     return 1;
+ }
+
+ static int read_import_profile(int sock, const char *url, char uid[16]) {
+     int has_uid = request_id(url, "uid", uid, 16);
+     if (has_uid == 0) {
+         int foreground = 0;
+         if (sceUserServiceGetForegroundUser(&foreground) == 0 && foreground > 0) {
+             snprintf(uid, 16, "%x", (unsigned int)foreground);
+             return 1;
+         }
+     } else if (has_uid > 0 && valid_profile_id(uid)) {
+         return 1;
+     }
+     http_json(sock, "{\"error\":\"Select a console profile for this import\"}");
+     return 0;
+ }
+
+ static int check_title_profile(int sock, const char *title, char uid[16]) {
+     char err[128];
+     if (title_profile(title, uid, err, sizeof(err)) == 0) return 1;
+     char json[192];
+     snprintf(json, sizeof(json), "{\"error\":\"%s\"}", err);
+     http_json(sock, json);
+     return 0;
+ }
+
  static void cloud_begin_upload_title(int sock, const char *url) {
-     char tid[64] = {0};
+     char tid[32], uid[16];
+     if (!read_title_selection(sock, url, tid, uid)) return;
      char mode[16] = "enc";
-     char *tp = strstr(url, "id=");
-     if (tp) url_param_decode(tp + 3, tid, sizeof(tid));
      char *mp = strstr(url, "mode=");
      if (mp) url_param_decode(mp + 5, mode, sizeof(mode));
-     if (!tid[0]) { http_json(sock, "{\"error\":\"Missing id\"}"); return; }
      if (strcmp(mode, "enc") != 0) {
          http_json(sock, "{\"error\":\"Only encrypted cloud backups are supported in Phase 1\"}");
          return;
      }
 
+     pthread_mutex_lock(&g_mtx);
+     scan_saves();
+     int found = check_title_profile(sock, tid, uid);
+     pthread_mutex_unlock(&g_mtx);
+     if (!found) return;
+
      cloud_job_args_t *job = calloc(1, sizeof(*job));
      if (!job) { http_json(sock, "{\"error\":\"Out of memory\"}"); return; }
      job->is_title = 1;
      snprintf(job->title_id, sizeof(job->title_id), "%s", tid);
+     snprintf(job->uid, sizeof(job->uid), "%s", uid);
 
      char err[256] = {0};
      if (cloud_start_job(job, err, sizeof(err)) < 0) {
@@ -4998,10 +5311,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
  }
 
  static void cloud_begin_upload_save(int sock, const char *url) {
-     int idx = -1;
      char mode[16] = "enc";
-     char *p = strstr(url, "idx=");
-     if (p) idx = atoi(p + 4);
      char *mp = strstr(url, "mode=");
      if (mp) url_param_decode(mp + 5, mode, sizeof(mode));
      if (strcmp(mode, "enc") != 0) {
@@ -5013,7 +5323,8 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      memset(&save, 0, sizeof(save));
      pthread_mutex_lock(&g_mtx);
      scan_saves();
-     if (idx < 0 || idx >= g_save_count || g_saves[idx].is_usb) {
+     int idx = selected_save(url);
+     if (idx < 0 || g_saves[idx].is_usb) {
          pthread_mutex_unlock(&g_mtx);
          http_json(sock, "{\"error\":\"Invalid system save index\"}");
          return;
@@ -5805,19 +6116,13 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              struct dirent *ue;
              while ((ue = readdir(home))) {
                  if (ue->d_name[0] == '.') continue;
-                 char upath[MAX_PATH_LEN];
-                 snprintf(upath, sizeof(upath), "/user/home/%s/username.dat", ue->d_name);
-                 char uname[17] = {0};
-                 int fd = open(upath, O_RDONLY);
-                 if (fd >= 0) {
-                     read(fd, uname, 16);
-                     uname[16] = 0;
-                     close(fd);
-                 }
-                 if (!uname[0]) snprintf(uname, sizeof(uname), "User %s", ue->d_name);
+                 char uname[17], escaped_name[104];
+                 if (read_local_username(ue->d_name, uname) < 0)
+                     snprintf(uname, sizeof(uname), "User %s", ue->d_name);
+                 json_escape(uname, escaped_name, sizeof(escaped_name));
                  if (!first) json[pos++] = ',';
                  pos += snprintf(json + pos, sizeof(json) - pos,
-                     "{\"id\":\"%s\",\"name\":\"%s\"}", ue->d_name, uname);
+                     "{\"id\":\"%s\",\"name\":\"%s\"}", ue->d_name, escaped_name);
                  first = 0;
              }
              closedir(home);
@@ -5882,9 +6187,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/mount", 10) == 0 && url[10] != '_') {
          if (g_mounted) unmount_save();
 
-         int idx = -1;
-         char *p = strstr(url, "idx=");
-         if (p) idx = atoi(p + 4);
+         int idx = selected_save(url);
          if (idx < 0 || idx >= g_save_count) {
              http_json(sock, "{\"error\":\"Invalid index\"}"); return;
          }
@@ -6222,9 +6525,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      /* GET /api/download_raw?idx=N -> stream raw save image (no mount needed) */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/download_raw", 17) == 0) {
          scan_saves();
-         int idx = -1;
-         char *p = strstr(url, "idx=");
-         if (p) idx = atoi(p + 4);
+         int idx = selected_save(url);
          if (idx < 0 || idx >= g_save_count) {
              http_json(sock, "{\"error\":\"Invalid index\"}");
              return;
@@ -6330,10 +6631,9 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      /* GET /api/dump_usb?idx=N&usb=U -> mount, copy decrypted files to USB, unmount */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/dump_usb", 13) == 0) {
          scan_saves();
-         int idx = -1, usb_num = 0;
-         char *p = strstr(url, "idx=");
-         if (p) idx = atoi(p + 4);
-         p = strstr(url, "usb=");
+         int idx = selected_save(url);
+         int usb_num = 0;
+         char *p = strstr(url, "usb=");
          if (p) usb_num = atoi(p + 4);
          if (usb_num < 0 || usb_num > 7) usb_num = 0;
          if (idx < 0 || idx >= g_save_count) {
@@ -6355,15 +6655,11 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          }
 
          /* Create USB destination dirs */
-         char usb_base[64];
-         snprintf(usb_base, sizeof(usb_base), "/mnt/usb%d", usb_num);
-         char tmp[MAX_PATH_LEN];
-         snprintf(tmp, sizeof(tmp), "%s/PS5", usb_base); mkdir(tmp, 0777);
-         snprintf(tmp, sizeof(tmp), "%s/PS5/SAVEDATA", usb_base); mkdir(tmp, 0777);
-         snprintf(tmp, sizeof(tmp), "%s/PS5/SAVEDATA/GARLIC", usb_base); mkdir(tmp, 0777);
-         char title_dir[MAX_PATH_LEN];
-         snprintf(title_dir, sizeof(title_dir), "%s/PS5/SAVEDATA/GARLIC/%s", usb_base, s->title_id);
-         mkdir(title_dir, 0777);
+         char title_dir[MAX_PATH_LEN], uid[16];
+         request_id(url, "uid", uid, sizeof(uid));
+         manual_usb_title_dir(title_dir, sizeof(title_dir), usb_num, s->title_id,
+                              uid[0] ? uid : s->user_id, 1);
+         recursive_mkdir(title_dir);
          char save_dir[MAX_PATH_LEN];
          snprintf(save_dir, sizeof(save_dir), "%s/%s", title_dir, s->save_name);
 
@@ -6631,111 +6927,36 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
 
      /* GET /api/cloud/package_title?id=<title_id> -> encrypted ZIP for browser Drive upload */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/cloud/package_title", 24) == 0) {
-         char tid[64] = {0};
-         char *tp = strstr(url, "id=");
-         if (tp) url_param_decode(tp + 3, tid, sizeof(tid));
-         if (!tid[0]) { http_json(sock, "{\"error\":\"Missing id\"}"); return; }
+         char tid[32], uid[16];
+         if (!read_title_selection(sock, url, tid, uid)) return;
 
          mem_buf_t pkg;
-         char filename[256], err[256] = {0};
-         if (cloud_package_title(tid, iobuf, &pkg, filename, sizeof(filename), err, sizeof(err)) < 0) {
+         char filename[256], folder[40], err[256] = {0};
+         if (cloud_package_title(tid, uid, iobuf, &pkg, filename, sizeof(filename), folder, err, sizeof(err)) < 0) {
              char eesc[512], json[768];
              json_escape(err, eesc, sizeof(eesc));
              snprintf(json, sizeof(json), "{\"error\":\"%s\"}", eesc);
              http_json(sock, json);
              return;
          }
-         cloud_send_package_response(sock, filename, &pkg);
+         cloud_send_package_response(sock, filename, folder, &pkg);
          free(pkg.data);
          return;
      }
 
      /* GET /api/cloud/package?idx=N -> encrypted ZIP for browser Drive upload */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/cloud/package", 18) == 0) {
-         int idx = -1;
-         char *p = strstr(url, "idx=");
-         if (p) idx = atoi(p + 4);
-
          mem_buf_t pkg;
-         char filename[256], err[256] = {0};
-         if (cloud_package_single(idx, iobuf, &pkg, filename, sizeof(filename), err, sizeof(err)) < 0) {
+         char filename[256], folder[40], err[256] = {0};
+         if (cloud_package_single(url, iobuf, &pkg, filename, sizeof(filename), folder, err, sizeof(err)) < 0) {
              char eesc[512], json[768];
              json_escape(err, eesc, sizeof(eesc));
              snprintf(json, sizeof(json), "{\"error\":\"%s\"}", eesc);
              http_json(sock, json);
              return;
          }
-         cloud_send_package_response(sock, filename, &pkg);
+         cloud_send_package_response(sock, filename, folder, &pkg);
          free(pkg.data);
-         return;
-     }
-
-     /* GET /api/cloud/upload_title?id=<title_id>&mode=enc -> FTP encrypted title backup */
-     if (strcmp(method, "GET") == 0 && strncmp(url, "/api/cloud/upload_title", 23) == 0) {
-         char tid[64] = {0};
-         char mode[16] = "enc";
-         char *tp = strstr(url, "id=");
-         if (tp) url_param_decode(tp + 3, tid, sizeof(tid));
-         char *mp = strstr(url, "mode=");
-         if (mp) url_param_decode(mp + 5, mode, sizeof(mode));
-         if (!tid[0]) { http_json(sock, "{\"error\":\"Missing id\"}"); return; }
-         if (strcmp(mode, "enc") != 0) {
-             http_json(sock, "{\"error\":\"Only encrypted cloud backups are supported in Phase 1\"}");
-             return;
-         }
-
-         cloud_job_args_t *job = calloc(1, sizeof(*job));
-         if (!job) { http_json(sock, "{\"error\":\"Out of memory\"}"); return; }
-         job->is_title = 1;
-         snprintf(job->title_id, sizeof(job->title_id), "%s", tid);
-
-         char err[256] = {0};
-         if (cloud_start_job(job, err, sizeof(err)) < 0) {
-             free(job);
-             char eesc[512], json[768];
-             json_escape(err, eesc, sizeof(eesc));
-             snprintf(json, sizeof(json), "{\"error\":\"%s\"}", eesc);
-             http_json(sock, json);
-             return;
-         }
-         http_json(sock, "{\"ok\":true}");
-         return;
-     }
-
-     /* GET /api/cloud/upload?idx=N&mode=enc -> FTP encrypted single-save backup */
-     if (strcmp(method, "GET") == 0 && strncmp(url, "/api/cloud/upload", 17) == 0) {
-         int idx = -1;
-         char mode[16] = "enc";
-         char *p = strstr(url, "idx=");
-         if (p) idx = atoi(p + 4);
-         char *mp = strstr(url, "mode=");
-         if (mp) url_param_decode(mp + 5, mode, sizeof(mode));
-         if (strcmp(mode, "enc") != 0) {
-             http_json(sock, "{\"error\":\"Only encrypted cloud backups are supported in Phase 1\"}");
-             return;
-         }
-
-         scan_saves();
-         if (idx < 0 || idx >= g_save_count || g_saves[idx].is_usb) {
-             http_json(sock, "{\"error\":\"Invalid system save index\"}");
-             return;
-         }
-
-         cloud_job_args_t *job = calloc(1, sizeof(*job));
-         if (!job) { http_json(sock, "{\"error\":\"Out of memory\"}"); return; }
-         job->is_title = 0;
-         job->save = g_saves[idx];
-
-         char err[256] = {0};
-         if (cloud_start_job(job, err, sizeof(err)) < 0) {
-             free(job);
-             char eesc[512], json[768];
-             json_escape(err, eesc, sizeof(eesc));
-             snprintf(json, sizeof(json), "{\"error\":\"%s\"}", eesc);
-             http_json(sock, json);
-             return;
-         }
-         http_json(sock, "{\"ok\":true}");
          return;
      }
 
@@ -6842,6 +7063,8 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
 
      /* POST /api/import_encrypted?uid=<hex>&ps4=1 -> upload encrypted save, mount, check SFO + AID */
      if (strcmp(method, "POST") == 0 && strncmp(url, "/api/import_encrypted", 21) == 0) {
+         char uid_hex[16];
+         if (!read_import_profile(sock, url, uid_hex)) return;
          size_t clen = 0;
          char *cl = strcasestr(req, "Content-Length:");
          if (cl) clen = strtoul(cl + 15, NULL, 10);
@@ -6932,18 +7155,6 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
                 sfo.format, g_enc_ps4 ? "PS4" : "PS5");
 
          /* Get user's account_id for comparison */
-         char uid_hex[16] = {0};
-         char *uidp = strstr(url, "uid=");
-         if (uidp) {
-             strncpy(uid_hex, uidp + 4, sizeof(uid_hex) - 1);
-             char *amp = strchr(uid_hex, '&');
-             if (amp) *amp = 0;
-         }
-         if (!uid_hex[0]) {
-             int local_uid = 0;
-             sceUserServiceGetForegroundUser(&local_uid);
-             snprintf(uid_hex, sizeof(uid_hex), "%x", (uint32_t)local_uid);
-         }
 
          uint64_t user_aid = 0;
          int user_aid_known = get_account_id_for_user(uid_hex, &user_aid) == 0;
@@ -7744,9 +7955,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/mount_copy", 15) == 0) {
          if (g_mounted) unmount_save();
 
-         int idx = -1;
-         char *p = strstr(url, "idx=");
-         if (p) idx = atoi(p + 4);
+         int idx = selected_save(url);
          if (idx < 0 || idx >= g_save_count) {
              http_json(sock, "{\"error\":\"Invalid index\"}"); return;
          }
@@ -8112,22 +8321,14 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
 
      /* GET /api/import_check?uid=<hex> -> check if mounted save already exists on system */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/import_check", 17) == 0) {
+         char uid_hex[16];
+         if (!read_import_profile(sock, url, uid_hex)) return;
          if (!g_mounted) { http_json(sock, "{\"error\":\"No save mounted\"}"); return; }
          char sfo_path[MAX_PATH_LEN];
          snprintf(sfo_path, sizeof(sfo_path), "%s/sce_sys/param.sfo", g_mount_point);
          sfo_info_t sfo;
          if (parse_sfo(sfo_path, &sfo) < 0 || !sfo.title_id[0] || !sfo.dir_name[0]) {
              http_json(sock, "{\"exists\":false}"); return;
-         }
-         char uid_hex[16] = {0};
-         char *uidp = strstr(url, "uid=");
-         if (uidp) {
-             strncpy(uid_hex, uidp + 4, sizeof(uid_hex) - 1);
-             char *amp = strchr(uid_hex, '&'); if (amp) *amp = 0;
-         }
-         if (!uid_hex[0]) {
-             int local_uid = 0; sceUserServiceGetForegroundUser(&local_uid);
-             snprintf(uid_hex, sizeof(uid_hex), "%x", (uint32_t)local_uid);
          }
          char dst[MAX_PATH_LEN];
          snprintf(dst, sizeof(dst), "/user/home/%s/%s/%s/sdimg_%s",
@@ -8148,11 +8349,13 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
 
      /* GET /api/import_usb_save?idx=N&uid=<hex> -> import decrypted USB save to system */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/import_usb_save", 20) == 0) {
+         char uid_hex[16];
+         if (!read_import_profile(sock, url, uid_hex)) return;
+         uint32_t uid = (uint32_t)strtoul(uid_hex, NULL, 16);
          scan_saves();
-         int idx = -1;
-         char *p = strstr(url, "idx=");
-         if (p) idx = atoi(p + 4);
-         if (idx < 0 || idx >= g_save_count) {
+         int idx = selected_save(url);
+         if (idx < 0 || !g_saves[idx].is_usb ||
+             (g_saves[idx].user_id[0] && strcmp(g_saves[idx].user_id, uid_hex))) {
              http_json(sock, "{\"error\":\"Invalid index\"}"); return;
          }
          save_entry_t *s = &g_saves[idx];
@@ -8189,27 +8392,19 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              if (sfo_ret2 == -2) {
                  /* Zeroed SFO — regenerate from DB */
                  printf("[GarlicMgr] import_usb: zeroed param.sfo (encrypted), regenerating\n");
-                 char uid_hex_tmp[16] = {0};
-                 char *uidp_tmp = strstr(url, "uid=");
-                 if (uidp_tmp) { strncpy(uid_hex_tmp, uidp_tmp + 4, sizeof(uid_hex_tmp) - 1);
-                     char *amp = strchr(uid_hex_tmp, '&'); if (amp) *amp = 0; }
-                 if (!uid_hex_tmp[0]) {
-                     int lu = 0; sceUserServiceGetForegroundUser(&lu);
-                     snprintf(uid_hex_tmp, sizeof(uid_hex_tmp), "%x", (uint32_t)lu);
-                 }
                  /* Derive dir_name for DB: strip sdimg_ prefix from save_name */
                  const char *lookup_dir2 = s->save_name;
                  if (strncmp(lookup_dir2, "sdimg_", 6) == 0) lookup_dir2 += 6;
 
                  char db_main_title[128] = {0}, db_sub_title[128] = {0}, db_gtid[32] = {0};
                  uint64_t db_aid = 0, db_blocks = 96, db_sysblocks = 0;
-                 uint32_t db_uid = (uint32_t)strtoul(uid_hex_tmp, NULL, 16);
+                 uint32_t db_uid = (uint32_t)strtoul(uid_hex, NULL, 16);
                  int db_found = 0, db_is_ps4 = 0;
                  const char *db_types[] = {"savedata_prospero", "savedata"};
                  for (int dt = 0; dt < 2 && !db_found; dt++) {
                      char db_path[MAX_PATH_LEN];
                      snprintf(db_path, sizeof(db_path), "/system_data/%s/%s/db/user/savedata.db",
-                              db_types[dt], uid_hex_tmp);
+                              db_types[dt], uid_hex);
                      sqlite3 *db = NULL;
                      if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
                          char sql[512];
@@ -8255,23 +8450,6 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              g_enc_ps4 = sfo_is_ps4(&sfo, g_enc_ps4);
              printf("[GarlicMgr] import_usb: encrypted %s/%s FORMAT=%s %s\n",
                     sfo.title_id, sfo.dir_name, sfo.format, g_enc_ps4 ? "PS4" : "PS5");
-
-             /* Get user info */
-             char uid_hex[16] = {0};
-             char *uidp = strstr(url, "uid=");
-             if (uidp) {
-                 strncpy(uid_hex, uidp + 4, sizeof(uid_hex) - 1);
-                 char *amp = strchr(uid_hex, '&'); if (amp) *amp = 0;
-             }
-             uint32_t uid;
-             if (uid_hex[0]) {
-                 uid = (uint32_t)strtoul(uid_hex, NULL, 16);
-             } else {
-                 int local_uid = 0;
-                 sceUserServiceGetForegroundUser(&local_uid);
-                 uid = (uint32_t)local_uid;
-                 snprintf(uid_hex, sizeof(uid_hex), "%x", uid);
-             }
 
              /* Resign */
              uint64_t local_aid = 0;
@@ -8462,14 +8640,6 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              printf("[GarlicMgr] import_usb: zeroed param.sfo, regenerating from DB\n");
 
              /* Get uid for DB lookup */
-             char uid_hex_tmp[16] = {0};
-             char *uidp_tmp = strstr(url, "uid=");
-             if (uidp_tmp) { strncpy(uid_hex_tmp, uidp_tmp + 4, sizeof(uid_hex_tmp) - 1);
-                 char *amp = strchr(uid_hex_tmp, '&'); if (amp) *amp = 0; }
-             if (!uid_hex_tmp[0]) {
-                 int lu = 0; sceUserServiceGetForegroundUser(&lu);
-                 snprintf(uid_hex_tmp, sizeof(uid_hex_tmp), "%x", (uint32_t)lu);
-             }
 
              /* Derive dir_name for DB lookup: save_name is the folder name for decrypted saves */
              const char *lookup_dir = s->save_name;
@@ -8477,13 +8647,13 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              /* Try both PS5 and PS4 DBs */
              char db_main_title[128] = {0}, db_sub_title[128] = {0}, db_gtid[32] = {0};
              uint64_t db_aid = 0, db_blocks = 96, db_sysblocks = 0;
-             uint32_t db_uid = (uint32_t)strtoul(uid_hex_tmp, NULL, 16);
+             uint32_t db_uid = (uint32_t)strtoul(uid_hex, NULL, 16);
              int db_found = 0, db_is_ps4 = 0;
              const char *db_types[] = {"savedata_prospero", "savedata"};
              for (int dt = 0; dt < 2 && !db_found; dt++) {
                  char db_path[MAX_PATH_LEN];
                  snprintf(db_path, sizeof(db_path), "/system_data/%s/%s/db/user/savedata.db",
-                          db_types[dt], uid_hex_tmp);
+                          db_types[dt], uid_hex);
                  sqlite3 *db = NULL;
                  if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
                      char sql[512];
@@ -8538,23 +8708,6 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          g_enc_ps4 = is_ps4;
          printf("[GarlicMgr] import_usb: %s/%s FORMAT=%s %s\n",
                 sfo.title_id, sfo.dir_name, sfo.format, is_ps4 ? "PS4" : "PS5");
-
-         /* Get user info */
-         char uid_hex[16] = {0};
-         char *uidp = strstr(url, "uid=");
-         if (uidp) {
-             strncpy(uid_hex, uidp + 4, sizeof(uid_hex) - 1);
-             char *amp = strchr(uid_hex, '&'); if (amp) *amp = 0;
-         }
-         uint32_t uid;
-         if (uid_hex[0]) {
-             uid = (uint32_t)strtoul(uid_hex, NULL, 16);
-         } else {
-             int local_uid = 0;
-             sceUserServiceGetForegroundUser(&local_uid);
-             uid = (uint32_t)local_uid;
-             snprintf(uid_hex, sizeof(uid_hex), "%x", uid);
-         }
 
          pid_t rpid = getpid();
          kernel_set_ucred_uid(rpid, 0);
@@ -8930,6 +9083,9 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
 
      /* GET /api/import_finish -> parse SFO, resign, unmount, copy to final location, update DB */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/import_finish", 18) == 0) {
+         char uid_hex[16];
+         if (!read_import_profile(sock, url, uid_hex)) return;
+         uint32_t uid = (uint32_t)strtoul(uid_hex, NULL, 16);
          if (!g_mounted) {
              http_json(sock, "{\"error\":\"No save mounted\"}"); return;
          }
@@ -8952,19 +9108,11 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              int has_db = 0;
              if (g_mounted_idx >= 0) {
                  save_entry_t *ms = &g_saves[g_mounted_idx];
-                 char uid_hex_tmp[16] = {0};
-                 char *uidp_tmp = strstr(url, "uid=");
-                 if (uidp_tmp) { strncpy(uid_hex_tmp, uidp_tmp + 4, sizeof(uid_hex_tmp) - 1);
-                     char *amp = strchr(uid_hex_tmp, '&'); if (amp) *amp = 0; }
-                 if (!uid_hex_tmp[0]) {
-                     int lu = 0; sceUserServiceGetForegroundUser(&lu);
-                     snprintf(uid_hex_tmp, sizeof(uid_hex_tmp), "%x", (uint32_t)lu);
-                 }
                  const char *db_types[] = {"savedata_prospero", "savedata"};
                  for (int dt = 0; dt < 2 && !has_db; dt++) {
                      char db_path[MAX_PATH_LEN];
                      snprintf(db_path, sizeof(db_path), "/system_data/%s/%s/db/user/savedata.db",
-                              db_types[dt], uid_hex_tmp);
+                              db_types[dt], uid_hex);
                      sqlite3 *db = NULL;
                      if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
                          char sql[512];
@@ -9033,24 +9181,6 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          printf("[GarlicMgr] import: title_id=%s dir=%s title=%s blocks=%llu FORMAT=%s %s\n",
                 sfo.title_id, sfo.dir_name, sfo.main_title, (unsigned long long)sfo.blocks,
                 sfo.format, g_enc_ps4 ? "(PS4)" : "(PS5)");
-
-         /* Get user info — prefer uid query param, fallback to foreground user */
-         char uid_hex[16] = {0};
-         char *uidp = strstr(url, "uid=");
-         if (uidp) {
-             strncpy(uid_hex, uidp + 4, sizeof(uid_hex) - 1);
-             char *amp = strchr(uid_hex, '&');
-             if (amp) *amp = 0;
-         }
-         uint32_t uid;
-         if (uid_hex[0]) {
-             uid = (uint32_t)strtoul(uid_hex, NULL, 16);
-         } else {
-             int local_uid = 0;
-             sceUserServiceGetForegroundUser(&local_uid);
-             uid = (uint32_t)local_uid;
-             snprintf(uid_hex, sizeof(uid_hex), "%x", uid);
-         }
 
          /* Read local account_id from registry */
          uint64_t local_aid = 0;
@@ -9345,74 +9475,25 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
 
      /* GET /api/export_title?id=<title_id> -> zip all saves for a title */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/export_title", 17) == 0 && url[17] != '_') {
-         char tid[64] = {0};
-         char *tp = strstr(url, "id=");
-         if (tp) {
-             strncpy(tid, tp + 3, sizeof(tid) - 1);
-             char *amp = strchr(tid, '&');
-             if (amp) *amp = 0;
-             /* URL-decode */
-             char *r = tid, *w = tid;
-             while (*r) {
-                 if (*r == '%' && r[1] && r[2]) {
-                     char hex[3] = {r[1], r[2], 0};
-                     *w++ = (char)strtol(hex, NULL, 16);
-                     r += 3;
-                 } else { *w++ = *r++; }
-             }
-             *w = 0;
-         }
-         if (!tid[0]) { http_json(sock, "{\"error\":\"Missing id\"}"); return; }
-
+         char tid[32], uid[16];
+         if (!read_title_selection(sock, url, tid, uid)) return;
          scan_saves();
+         if (!check_title_profile(sock, tid, uid)) return;
          kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
 
-         /* Collect all saves matching this title_id (x2 for PS4 .bin companions) */
-         zip_file_t *zfiles = malloc(g_save_count * 2 * sizeof(zip_file_t));
-         char **names = malloc(g_save_count * 2 * sizeof(char*));
-         char **allocs = malloc(g_save_count * sizeof(char*));
+         zip_file_t *files = NULL;
+         char **names = NULL, **allocs = NULL, err[128];
          int nfiles = 0, nallocs = 0;
-         for (int i = 0; i < g_save_count; i++) {
-             if (strcmp(g_saves[i].title_id, tid) != 0) continue;
-             struct stat fst;
-             if (stat(g_saves[i].path, &fst) < 0) continue;
-             zfiles[nfiles].path = g_saves[i].path;
-             names[nfiles] = malloc(512);
-             snprintf(names[nfiles], 512, "%s/%s", tid, g_saves[i].save_name);
-             zfiles[nfiles].name = names[nfiles];
-
-             /* For PS4 saves, also include .bin key if it exists */
-             if (g_saves[i].is_ps4 && strncmp(g_saves[i].save_name, "sdimg_", 6) == 0) {
-                 const char *savename = g_saves[i].save_name + 6;
-                 char dir[MAX_PATH_LEN];
-                 strncpy(dir, g_saves[i].path, sizeof(dir) - 1);
-                 dir[sizeof(dir) - 1] = 0;
-                 char *sl = strrchr(dir, '/');
-                 if (sl) *(sl + 1) = 0;
-                 char *bin_path = malloc(MAX_PATH_LEN);
-                 snprintf(bin_path, MAX_PATH_LEN, "%s%s.bin", dir, savename);
-                 if (stat(bin_path, &fst) == 0) {
-                     nfiles++;
-                     zfiles[nfiles].path = bin_path;
-                     allocs[nallocs++] = bin_path;
-                     names[nfiles] = malloc(512);
-                     snprintf(names[nfiles], 512, "%s/%s.bin", tid, savename);
-                     zfiles[nfiles].name = names[nfiles];
-                 } else {
-                     free(bin_path);
-                 }
-             }
-             nfiles++;
-         }
-
-         if (nfiles == 0) {
-             free(zfiles); free(names); free(allocs);
-             http_json(sock, "{\"error\":\"No saves found for this title\"}");
+         if (cloud_collect_title_files(tid, uid, &files, &names, &allocs,
+                                       &nfiles, &nallocs, err, sizeof(err)) < 0) {
+             char json[192];
+             snprintf(json, sizeof(json), "{\"error\":\"%s\"}", err);
+             http_json(sock, json);
              return;
          }
 
          char zip_name[128];
-         snprintf(zip_name, sizeof(zip_name), "%s_saves.zip", tid);
+         snprintf(zip_name, sizeof(zip_name), "%s_%s_saves.zip", tid, uid);
          char hdr[512];
          int hlen = snprintf(hdr, sizeof(hdr),
              "HTTP/1.1 200 OK\r\n"
@@ -9421,42 +9502,25 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              "Access-Control-Allow-Origin: *\r\n"
              "Connection: close\r\n\r\n", zip_name);
          send(sock, hdr, hlen, 0);
-         zip_send_files(sock, zfiles, nfiles, iobuf);
-
-         for (int i = 0; i < nfiles; i++) free(names[i]);
-         for (int i = 0; i < nallocs; i++) free(allocs[i]);
-         free(names); free(zfiles); free(allocs);
+         zip_send_files(sock, files, nfiles, iobuf);
+         cloud_free_title_files(names, allocs, nfiles, nallocs, files);
          return;
      }
 
      /* GET /api/export_title_dec?id=<title_id> -> mount each save, zip decrypted contents */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/export_title_dec", 21) == 0) {
-         char tid[64] = {0};
-         char *tp = strstr(url, "id=");
-         if (tp) {
-             strncpy(tid, tp + 3, sizeof(tid) - 1);
-             char *amp = strchr(tid, '&');
-             if (amp) *amp = 0;
-             char *r = tid, *w = tid;
-             while (*r) {
-                 if (*r == '%' && r[1] && r[2]) {
-                     char hex[3] = {r[1], r[2], 0};
-                     *w++ = (char)strtol(hex, NULL, 16);
-                     r += 3;
-                 } else { *w++ = *r++; }
-             }
-             *w = 0;
-         }
-         if (!tid[0]) { http_json(sock, "{\"error\":\"Missing id\"}"); return; }
-
+         char tid[32], uid[16];
+         if (!read_title_selection(sock, url, tid, uid)) return;
          scan_saves();
+         if (!check_title_profile(sock, tid, uid)) return;
          kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
 
          /* Collect indices of saves matching this title */
          int *indices = malloc(g_save_count * sizeof(int));
+         if (!indices) { http_json(sock, "{\"error\":\"Out of memory\"}"); return; }
          int nidx = 0;
          for (int i = 0; i < g_save_count; i++)
-             if (strcmp(g_saves[i].title_id, tid) == 0)
+             if (system_title_save(&g_saves[i], tid, uid))
                  indices[nidx++] = i;
 
          if (nidx == 0) {
@@ -9486,7 +9550,12 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
 
          for (int n = 0; n < nidx && total < all_capacity; n++) {
              int idx = indices[n];
-             if (g_mounted) unmount_save();
+             if (g_mounted && unmount_save() < 0) {
+                 for (int j = 0; j < total; j++) free(all_entries[j].data);
+                 free(all_entries); free(indices);
+                 http_json(sock, "{\"error\":\"Cannot unmount the active save\"}");
+                 return;
+             }
 
              int ret = mount_save(idx);
              if (ret < 0) continue;
@@ -9646,7 +9715,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
 
          /* Stream the combined zip */
          char zip_name[128];
-         snprintf(zip_name, sizeof(zip_name), "%s_saves_dec.zip", tid);
+         snprintf(zip_name, sizeof(zip_name), "%s_%s_saves_dec.zip", tid, uid);
          char hdr[512];
          int hlen = snprintf(hdr, sizeof(hdr),
              "HTTP/1.1 200 OK\r\n"
@@ -9706,220 +9775,86 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          return;
      }
 
-     /* GET /api/delete_save?idx=N -> delete a single save from disk and DB */
+     /* GET /api/delete_save?idx=N&uid=<hex> */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/delete_save", 16) == 0) {
+         char uid[16];
+         if (request_id(url, "uid", uid, sizeof(uid)) != 1) {
+             http_json(sock, "{\"error\":\"Select a console profile before deleting saves\"}"); return;
+         }
          scan_saves();
-         int idx = -1;
-         char *p = strstr(url, "idx=");
-         if (p) idx = atoi(p + 4);
-         if (idx < 0 || idx >= g_save_count) {
-             http_json(sock, "{\"error\":\"Invalid index\"}"); return;
+         int idx = selected_save(url);
+         if (idx < 0) {
+             http_json(sock, "{\"error\":\"Save is no longer available for this profile\"}"); return;
          }
 
          pid_t rpid = getpid();
          kernel_set_ucred_uid(rpid, 0);
          kernel_set_ucred_authid(rpid, 0x4800000000000010ULL);
-
-         save_entry_t *s = &g_saves[idx];
-
-         /* Delete the save file */
-         unlink(s->path);
-         printf("[GarlicMgr] delete_save: %s\n", s->path);
-
-         /* Delete .bin companion for PS4 */
-         if (s->is_ps4 && strncmp(s->save_name, "sdimg_", 6) == 0) {
-             const char *sname = s->save_name + 6;
-             char dir[MAX_PATH_LEN];
-             strncpy(dir, s->path, sizeof(dir) - 1);
-             dir[sizeof(dir) - 1] = 0;
-             char *sl = strrchr(dir, '/');
-             if (sl) *(sl + 1) = 0;
-             char bin_path[MAX_PATH_LEN];
-             snprintf(bin_path, sizeof(bin_path), "%s%s.bin", dir, sname);
-             unlink(bin_path);
+         if (g_mounted && unmount_save() < 0) {
+             http_json(sock, "{\"error\":\"Cannot unmount the active save\"}"); return;
          }
-
-         /* Delete from DB if not a USB save */
-         if (!s->is_usb && strncmp(s->save_name, "sdimg_", 6) == 0) {
-             const char *dir_name = s->save_name + 6;
-             const char *sd = s->is_ps4 ? "savedata" : "savedata_prospero";
-             char db_path[MAX_PATH_LEN];
-             snprintf(db_path, sizeof(db_path),
-                      "/system_data/%s/%s/db/user/savedata.db", sd, s->user_id);
-             sqlite3 *db = NULL;
-             if (sqlite3_open(db_path, &db) == SQLITE_OK) {
-                 char sql[512];
-                 snprintf(sql, sizeof(sql),
-                          "DELETE FROM savedata WHERE title_id='%s' AND dir_name='%s'",
-                          s->title_id, dir_name);
-                 char *err_msg = NULL;
-                 int ret = sqlite3_exec(db, sql, NULL, 0, &err_msg);
-                 if (ret != SQLITE_OK) {
-                     printf("[GarlicMgr] delete_save DB error: %s\n", err_msg);
-                     sqlite3_free(err_msg);
-                 } else {
-                     printf("[GarlicMgr] delete_save: removed %s/%s from %s DB\n",
-                            s->title_id, dir_name, sd);
-                 }
-                 sqlite3_close(db);
-             }
+         if (delete_profile_save(&g_saves[idx]) < 0) {
+             http_json(sock, "{\"error\":\"Could not delete the save\"}"); return;
          }
-
-         /* Try to remove title dir if now empty */
-         {
-             char title_dir[MAX_PATH_LEN];
-             strncpy(title_dir, s->path, sizeof(title_dir) - 1);
-             title_dir[sizeof(title_dir) - 1] = 0;
-             char *sl = strrchr(title_dir, '/');
-             if (sl) *sl = 0;
-             rmdir(title_dir); /* only succeeds if empty */
-         }
-
          http_json(sock, "{\"ok\":true}");
          return;
      }
 
-     /* GET /api/delete_title?id=<title_id> -> delete all saves for a title from disk and DB */
+     /* GET /api/delete_title?id=<title>&uid=<hex>[&source=usb] */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/delete_title", 17) == 0) {
-         char tid[64] = {0};
-         char *tp = strstr(url, "id=");
-         if (tp) {
-             strncpy(tid, tp + 3, sizeof(tid) - 1);
-             char *amp = strchr(tid, '&');
-             if (amp) *amp = 0;
-             char *r = tid, *w = tid;
-             while (*r) {
-                 if (*r == '%' && r[1] && r[2]) {
-                     char hex[3] = {r[1], r[2], 0};
-                     *w++ = (char)strtol(hex, NULL, 16);
-                     r += 3;
-                 } else { *w++ = *r++; }
-             }
-             *w = 0;
+         char tid[32], uid[16], source[8];
+         if (!read_title_selection(sock, url, tid, uid)) return;
+         if (!uid[0]) {
+             http_json(sock, "{\"error\":\"Select a console profile before deleting saves\"}"); return;
          }
-         if (!tid[0]) { http_json(sock, "{\"error\":\"Missing id\"}"); return; }
-
+         int has_source = request_id(url, "source", source, sizeof(source));
+         if (has_source != 0 && (has_source < 0 || strcmp(source, "usb"))) {
+             http_json(sock, "{\"error\":\"Invalid save source or profile\"}"); return;
+         }
+         int usb = has_source == 1;
          scan_saves();
+         if (!usb && !check_title_profile(sock, tid, uid)) return;
+
          pid_t rpid = getpid();
          kernel_set_ucred_uid(rpid, 0);
          kernel_set_ucred_authid(rpid, 0x4800000000000010ULL);
+         if (g_mounted && unmount_save() < 0) {
+             http_json(sock, "{\"error\":\"Cannot unmount the active save\"}"); return;
+         }
 
-         int deleted = 0;
-         /* Track unique (uid, is_ps4) pairs for DB cleanup */
-         typedef struct { char uid[16]; int is_ps4; } uid_entry_t;
-         uid_entry_t uids[32];
-         int nuid = 0;
-
+         int deleted = 0, failed = 0;
          for (int i = 0; i < g_save_count; i++) {
-             if (strcmp(g_saves[i].title_id, tid) != 0) continue;
-             if (g_saves[i].is_usb) continue; /* don't delete USB saves */
-
-             /* Delete the save file */
-             unlink(g_saves[i].path);
-             printf("[GarlicMgr] delete: %s\n", g_saves[i].path);
-
-             /* Delete .bin companion for PS4 */
-             if (g_saves[i].is_ps4 && strncmp(g_saves[i].save_name, "sdimg_", 6) == 0) {
-                 const char *sname = g_saves[i].save_name + 6;
-                 char dir[MAX_PATH_LEN];
-                 strncpy(dir, g_saves[i].path, sizeof(dir) - 1);
-                 dir[sizeof(dir) - 1] = 0;
-                 char *sl = strrchr(dir, '/');
-                 if (sl) *(sl + 1) = 0;
-                 char bin_path[MAX_PATH_LEN];
-                 snprintf(bin_path, sizeof(bin_path), "%s%s.bin", dir, sname);
-                 unlink(bin_path);
-             }
-
-             /* Track uid for DB cleanup */
-             int found = 0;
-             for (int u = 0; u < nuid; u++) {
-                 if (strcmp(uids[u].uid, g_saves[i].user_id) == 0 && uids[u].is_ps4 == g_saves[i].is_ps4) {
-                     found = 1; break;
-                 }
-             }
-             if (!found && nuid < 32) {
-                 strncpy(uids[nuid].uid, g_saves[i].user_id, sizeof(uids[nuid].uid) - 1);
-                 uids[nuid].is_ps4 = g_saves[i].is_ps4;
-                 nuid++;
-             }
-             deleted++;
+             const save_entry_t *save = &g_saves[i];
+             if (save->is_usb != usb || strcmp(save->title_id, tid) || strcmp(save->user_id, uid))
+                 continue;
+             if (delete_profile_save(save) == 0) deleted++;
+             else failed++;
          }
-
-         /* Remove title directories if empty */
-         for (int u = 0; u < nuid; u++) {
-             const char *sd = uids[u].is_ps4 ? "savedata" : "savedata_prospero";
-             char title_dir[MAX_PATH_LEN];
-             snprintf(title_dir, sizeof(title_dir), "/user/home/%s/%s/%s", uids[u].uid, sd, tid);
-             rmdir(title_dir); /* only succeeds if empty */
-
-             /* Delete from savedata.db */
-             char db_path[MAX_PATH_LEN];
-             snprintf(db_path, sizeof(db_path),
-                      "/system_data/%s/%s/db/user/savedata.db", sd, uids[u].uid);
-             sqlite3 *db = NULL;
-             if (sqlite3_open(db_path, &db) == SQLITE_OK) {
-                 char sql[256];
-                 snprintf(sql, sizeof(sql),
-                          "DELETE FROM savedata WHERE title_id='%s'", tid);
-                 char *err_msg = NULL;
-                 int ret = sqlite3_exec(db, sql, NULL, 0, &err_msg);
-                 if (ret != SQLITE_OK) {
-                     printf("[GarlicMgr] delete DB error: %s\n", err_msg);
-                     sqlite3_free(err_msg);
-                 } else {
-                     printf("[GarlicMgr] delete: removed %s from %s DB\n", tid, sd);
-                 }
-                 sqlite3_close(db);
-             }
-         }
-
          char json[128];
-         snprintf(json, sizeof(json), "{\"ok\":true,\"deleted\":%d}", deleted);
+         snprintf(json, sizeof(json), "{\"ok\":true,\"deleted\":%d,\"failed\":%d}", deleted, failed);
          http_json(sock, json);
          return;
      }
 
      /* GET /api/dump_title_usb?id=<title_id>&usb=N -> copy all encrypted saves for a title to USB */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/dump_title_usb", 19) == 0 && url[19] != '_') {
-         char tid[64] = {0};
+         char tid[32], uid[16];
+         if (!read_title_selection(sock, url, tid, uid)) return;
          int usb_num = 0;
-         char *tp = strstr(url, "id=");
-         if (tp) {
-             strncpy(tid, tp + 3, sizeof(tid) - 1);
-             char *amp = strchr(tid, '&');
-             if (amp) *amp = 0;
-             char *r = tid, *w = tid;
-             while (*r) {
-                 if (*r == '%' && r[1] && r[2]) {
-                     char hex[3] = {r[1], r[2], 0};
-                     *w++ = (char)strtol(hex, NULL, 16);
-                     r += 3;
-                 } else { *w++ = *r++; }
-             }
-             *w = 0;
-         }
-         tp = strstr(url, "usb=");
-         if (tp) usb_num = atoi(tp + 4);
+         char *usb_param = strstr(url, "usb=");
+         if (usb_param) usb_num = atoi(usb_param + 4);
          if (usb_num < 0 || usb_num > 7) usb_num = 0;
-         if (!tid[0]) { http_json(sock, "{\"error\":\"Missing id\"}"); return; }
-
          scan_saves();
+         if (!check_title_profile(sock, tid, uid)) return;
          kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
 
-         char usb_base[64];
-         snprintf(usb_base, sizeof(usb_base), "/mnt/usb%d", usb_num);
-         char tmp[MAX_PATH_LEN];
-         snprintf(tmp, sizeof(tmp), "%s/PS5", usb_base); mkdir(tmp, 0777);
-         snprintf(tmp, sizeof(tmp), "%s/PS5/SAVEDATA", usb_base); mkdir(tmp, 0777);
-         snprintf(tmp, sizeof(tmp), "%s/PS5/SAVEDATA/GARLIC", usb_base); mkdir(tmp, 0777);
          char title_dir[MAX_PATH_LEN];
-         snprintf(title_dir, sizeof(title_dir), "%s/PS5/SAVEDATA/GARLIC/%s", usb_base, tid);
-         mkdir(title_dir, 0777);
+         manual_usb_title_dir(title_dir, sizeof(title_dir), usb_num, tid, uid, 0);
+         recursive_mkdir(title_dir);
 
          int copied = 0, failed = 0;
          for (int i = 0; i < g_save_count; i++) {
-             if (strcmp(g_saves[i].title_id, tid) != 0) continue;
+             if (!system_title_save(&g_saves[i], tid, uid)) continue;
              char dst[MAX_PATH_LEN];
              snprintf(dst, sizeof(dst), "%s/%s", title_dir, g_saves[i].save_name);
              if (copy_file(g_saves[i].path, dst) == 0) {
@@ -9943,52 +9878,32 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              }
          }
 
-         char json[256];
-         snprintf(json, sizeof(json), "{\"ok\":true,\"copied\":%d,\"failed\":%d,\"path\":\"%s\"}", copied, failed, title_dir);
+         char json[2048], path[1536];
+         json_escape(title_dir, path, sizeof(path));
+         snprintf(json, sizeof(json), "{\"ok\":true,\"copied\":%d,\"failed\":%d,\"path\":\"%s\"}", copied, failed, path);
          http_json(sock, json);
          return;
      }
 
      /* GET /api/dump_title_dec_usb?id=<title_id>&usb=N -> mount each save, copy decrypted to USB */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/dump_title_dec_usb", 23) == 0) {
-         char tid[64] = {0};
+         char tid[32], uid[16];
+         if (!read_title_selection(sock, url, tid, uid)) return;
          int usb_num = 0;
-         char *tp = strstr(url, "id=");
-         if (tp) {
-             strncpy(tid, tp + 3, sizeof(tid) - 1);
-             char *amp = strchr(tid, '&');
-             if (amp) *amp = 0;
-             char *r = tid, *w = tid;
-             while (*r) {
-                 if (*r == '%' && r[1] && r[2]) {
-                     char hex[3] = {r[1], r[2], 0};
-                     *w++ = (char)strtol(hex, NULL, 16);
-                     r += 3;
-                 } else { *w++ = *r++; }
-             }
-             *w = 0;
-         }
-         tp = strstr(url, "usb=");
-         if (tp) usb_num = atoi(tp + 4);
+         char *usb_param = strstr(url, "usb=");
+         if (usb_param) usb_num = atoi(usb_param + 4);
          if (usb_num < 0 || usb_num > 7) usb_num = 0;
-         if (!tid[0]) { http_json(sock, "{\"error\":\"Missing id\"}"); return; }
-
          scan_saves();
+         if (!check_title_profile(sock, tid, uid)) return;
          kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
 
-         char usb_base[64];
-         snprintf(usb_base, sizeof(usb_base), "/mnt/usb%d", usb_num);
-         char tmp[MAX_PATH_LEN];
-         snprintf(tmp, sizeof(tmp), "%s/PS5", usb_base); mkdir(tmp, 0777);
-         snprintf(tmp, sizeof(tmp), "%s/PS5/SAVEDATA", usb_base); mkdir(tmp, 0777);
-         snprintf(tmp, sizeof(tmp), "%s/PS5/SAVEDATA/GARLIC", usb_base); mkdir(tmp, 0777);
          char title_dir[MAX_PATH_LEN];
-         snprintf(title_dir, sizeof(title_dir), "%s/PS5/SAVEDATA/GARLIC/%s", usb_base, tid);
-         mkdir(title_dir, 0777);
+         manual_usb_title_dir(title_dir, sizeof(title_dir), usb_num, tid, uid, 1);
+         recursive_mkdir(title_dir);
 
          int copied = 0, failed = 0;
          for (int i = 0; i < g_save_count; i++) {
-             if (strcmp(g_saves[i].title_id, tid) != 0) continue;
+             if (!system_title_save(&g_saves[i], tid, uid)) continue;
 
              if (g_mounted) unmount_save();
              int ret = mount_save(i);
@@ -10005,8 +9920,9 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              else failed++;
          }
 
-         char json[256];
-         snprintf(json, sizeof(json), "{\"ok\":true,\"copied\":%d,\"failed\":%d,\"path\":\"%s\"}", copied, failed, title_dir);
+         char json[2048], path[1536];
+         json_escape(title_dir, path, sizeof(path));
+         snprintf(json, sizeof(json), "{\"ok\":true,\"copied\":%d,\"failed\":%d,\"path\":\"%s\"}", copied, failed, path);
          http_json(sock, json);
          return;
      }
