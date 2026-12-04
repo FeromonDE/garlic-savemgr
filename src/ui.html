@@ -3494,6 +3494,7 @@ function showTitleMenu(e, titleId, isUsb) {
 async function showExportModal(titleId, decrypted) {
   closeCtxMenu();
   const uid = curUid;
+  const nickname = users.find(user => user.id === uid)?.name || uid;
   const label = decrypted ? t('toolbar.export_decrypted', 'Export All Decrypted') : t('toolbar.export_all', 'Export All Saves');
   let usbHtml = '<div style="color:var(--dm);font-size:12px;margin-top:8px">' + t('saves.usb_checking', 'Checking USB drives...') + '</div>';
 
@@ -3503,17 +3504,25 @@ async function showExportModal(titleId, decrypted) {
   m.innerHTML =
     '<div style="background:var(--s1);border:1px solid var(--bd);border-radius:12px;padding:24px;max-width:400px;width:90%">'
     + '<div style="font-size:14px;font-weight:700;color:var(--tx);margin-bottom:16px">' + label + '</div>'
+    + '<div style="font-size:12px;color:var(--dm);margin-bottom:12px">'
+    + esc(t('saves.export_profile', 'Profile {profile}', { profile: nickname })) + '</div>'
     + '<button class="btn grn" style="width:100%;margin-bottom:12px" id="emDl">' + t('common.download', 'Download') + '</button>'
     + '<div id="emUsb">' + usbHtml + '</div>'
     + '<button class="btn red" style="width:100%;margin-top:12px" id="emCancel">' + t('common.cancel', 'Cancel') + '</button>'
     + '</div>';
   document.body.appendChild(m);
 
-  m.querySelector('#emDl').onclick = () => {
+  m.querySelector('#emDl').onclick = async () => {
     m.remove();
-    const apiUrl = decrypted ? '/api/export_title_dec' : '/api/export_title';
-    log((decrypted ? 'Exporting all decrypted saves for ' : 'Exporting all saves for ') + titleId + '...');
-    window.location.href = apiUrl + profileQuery({ id: titleId }, uid);
+    if (bsy) return;
+    bsy = true; renderTB();
+    try {
+      await bulkExportTitle(titleId, decrypted, uid);
+    } catch (e) {
+      log('Export failed: ' + e.message, 'err');
+    } finally {
+      bsy = false; renderTB();
+    }
   };
   m.querySelector('#emCancel').onclick = () => m.remove();
 
@@ -4485,7 +4494,8 @@ async function dlZip() {
   bsy = true; renderTB();
   try {
     log('Downloading zip...');
-    const b = await fetchSaveResult('/api/download');
+    const r = await fetchProfileArchive('/api/download' + profileQuery({}), curUid);
+    const b = await r.blob();
     const s = si >= 0 ? S[si] : null;
     dl(b, s ? (s.title_id + '_' + s.save_name + '.zip') : 'save.zip');
     log('Downloaded ' + fmtB(b.size), 'ok');
@@ -4502,10 +4512,10 @@ async function dlBin() {
   const s = S[si];
   try {
     log('Unmounting to finalize...');
-    await fetch('/api/unmount'); mt = false;
+    await unmountIfNeeded();
     log('Downloading encrypted save...');
     const isPS4 = s.type === 'ps4';
-    const r = await fetch('/api/download_raw' + profileQuery({ idx: si }));
+    const r = await fetchProfileArchive('/api/download_raw' + profileQuery({ idx: si }), curUid);
     const b = await r.blob();
     const fname = isPS4 ? (s.title_id + '_' + s.save_name + '_enc.zip') : (s.title_id + '_' + s.save_name);
     dl(b, fname);
@@ -4659,28 +4669,47 @@ async function loadCloudConfigForAction() {
   return cfg;
 }
 
-async function googleDriveBackup(packageUrl, fallbackName, label, titleId) {
+async function fetchProfileArchive(url, uid) {
+  const r = await fetch(url, { cache: 'no-store' });
+  if ((r.headers.get('Content-Type') || '').includes('application/json')) {
+    const d = await r.json();
+    throw new Error(d.error || 'Could not create the profile archive');
+  }
+  if (!r.ok) throw new Error('Archive request failed: HTTP ' + r.status);
+  if (!uid || r.headers.get('X-Garlic-Profile-Id') !== uid) {
+    throw new Error('Garlic did not confirm the selected profile for this archive');
+  }
+  return r;
+}
+
+async function googleDriveBackup(packageUrl, fallbackName, label, titleId, uid = curUid) {
   const cfg = await loadCloudConfigForAction();
   const gd = cfg.google_drive || {};
   const targets = cfg.backup_targets || {};
-  const driveTarget = (targets.google_drive && targets.google_drive.enabled) || cfg.provider === 'google_drive';
+  const driveTarget = targets.google_drive?.enabled ?? (cfg.provider === 'google_drive');
   if (!driveTarget || (gd.mode || 'browser') !== 'browser') return false;
   log('Packaging ' + label + ' for Google Drive...');
-  const pr = await fetch(packageUrl);
-  const ct = pr.headers.get('Content-Type') || '';
-  if (ct.indexOf('application/json') >= 0) {
-    const d = await pr.json();
-    throw new Error(d.error || 'Package failed');
-  }
-  if (!pr.ok) throw new Error('Package failed: HTTP ' + pr.status);
+  const pr = await fetchProfileArchive(packageUrl, uid);
+  const encodedFolder = pr.headers.get('X-Garlic-Profile');
+  if (!encodedFolder) throw new Error('Garlic did not return the profile folder for this archive');
+  const profilePath = [titleId, decodeURIComponent(encodedFolder)];
   const blob = await pr.blob();
   const filename = filenameFromDisposition(pr.headers.get('Content-Disposition'), fallbackName);
   log('Uploading ' + filename + ' (' + fmtB(blob.size) + ') to Google Drive...');
-  const encodedFolder = pr.headers.get('X-Garlic-Profile');
-  const profilePath = encodedFolder ? [titleId, decodeURIComponent(encodedFolder)] : [];
   const result = await uploadBlobToDrive(blob, filename, cfg, profilePath);
   log('Google Drive upload complete' + (result.id ? ': ' + result.id : ''), 'ok');
   return true;
+}
+
+async function startProfileCloudUpload(path, params, uid) {
+  const statusResponse = await fetch('/api/cloud/status', { cache: 'no-store' });
+  const status = await statusResponse.json();
+  if (!statusResponse.ok || !status.profile_scoped_manual_backups) {
+    throw new Error('This Garlic payload cannot confirm profile-scoped cloud backups');
+  }
+  const r = await fetch(path + profileQuery({ ...params, mode: 'enc' }, uid));
+  const result = await r.json();
+  if (!r.ok || result.error) throw new Error(result.error || 'Cloud backup could not start');
 }
 
 function hasPs5BackupTargets(cfg) {
@@ -4774,20 +4803,17 @@ async function cloudBackupSave(idx) {
     if (mt) {
       bsy = true; renderTB();
       log('Unmounting to finalize encrypted save...');
-      await fetch('/api/unmount');
-      mt = false; cf = [];
+      await unmountIfNeeded();
       bsy = false; renderTB();
     }
     const cfg = await loadCloudConfigForAction();
     const handled = await googleDriveBackup('/api/cloud/package' + profileQuery({ idx }, uid),
       s.title_id + '_' + s.save_name + '_enc.zip',
-      s.title_id + '/' + s.save_name, s.title_id);
+      s.title_id + '/' + s.save_name, s.title_id, uid);
     if (handled && !hasPs5BackupTargets(cfg)) return;
     cloudBusy = true;
     log('Starting cloud backup for ' + s.title_id + '/' + s.save_name + '...');
-    const r = await fetch('/api/cloud/upload' + profileQuery({ idx, mode: 'enc' }, uid));
-    const d = await r.json();
-    if (d.error) throw new Error(d.error);
+    await startProfileCloudUpload('/api/cloud/upload', { idx }, uid);
     log('Cloud backup running in background...');
     startCloudPoll();
   } catch (e) {
@@ -4805,20 +4831,17 @@ async function cloudBackupTitle(titleId) {
     if (mt) {
       bsy = true; renderTB();
       log('Unmounting to finalize encrypted save...');
-      await fetch('/api/unmount');
-      mt = false; cf = [];
+      await unmountIfNeeded();
       bsy = false; renderTB();
     }
     const cfg = await loadCloudConfigForAction();
     const handled = await googleDriveBackup('/api/cloud/package_title' + profileQuery({ id: titleId }, uid),
       titleId + '_all_enc.zip',
-      'profile saves in ' + titleId, titleId);
+      'profile saves in ' + titleId, titleId, uid);
     if (handled && !hasPs5BackupTargets(cfg)) return;
     cloudBusy = true;
     log('Starting cloud backup for all saves in ' + titleId + '...');
-    const r = await fetch('/api/cloud/upload_title' + profileQuery({ id: titleId, mode: 'enc' }, uid));
-    const d = await r.json();
-    if (d.error) throw new Error(d.error);
+    await startProfileCloudUpload('/api/cloud/upload_title', { id: titleId }, uid);
     log('Cloud backup running in background...');
     startCloudPoll();
   } catch (e) {
@@ -4923,15 +4946,9 @@ async function bulkExportTitle(titleId, decrypted, uid = curUid) {
   await unmountIfNeeded();
   const apiUrl = decrypted ? '/api/export_title_dec' : '/api/export_title';
   log((decrypted ? 'Exporting all decrypted saves for ' : 'Exporting all saves for ') + titleId + '...');
-  const r = await fetch(apiUrl + profileQuery({ id: titleId }, uid));
-  const ct = r.headers.get('Content-Type') || '';
-  if (ct.indexOf('application/json') >= 0) {
-    const d = await r.json();
-    throw new Error(d.error || 'Export failed');
-  }
-  if (!r.ok) throw new Error('Export failed: HTTP ' + r.status);
+  const r = await fetchProfileArchive(apiUrl + profileQuery({ id: titleId }, uid), uid);
   const b = await r.blob();
-  const fallback = titleId + (decrypted ? '_dec_all.zip' : '_all.zip');
+  const fallback = titleId + '_' + uid + (decrypted ? '_saves_dec.zip' : '_saves.zip');
   const fn = filenameFromDisposition(r.headers.get('Content-Disposition'), fallback);
   dl(b, fn);
   log('Downloaded ' + titleId + ' (' + fmtB(b.size) + ')', 'ok');
@@ -4966,12 +4983,10 @@ async function bulkCloudBackupTitle(titleId, uid = curUid) {
   await unmountIfNeeded();
   const handled = await googleDriveBackup('/api/cloud/package_title' + profileQuery({ id: titleId }, uid),
     titleId + '_all_enc.zip',
-    'profile saves in ' + titleId, titleId);
+    'profile saves in ' + titleId, titleId, uid);
   if (handled && !hasPs5BackupTargets(await loadCloudConfigForAction())) return;
   cloudBusy = true;
-  const r = await fetch('/api/cloud/upload_title' + profileQuery({ id: titleId, mode: 'enc' }, uid));
-  const d = await r.json();
-  if (d.error) throw new Error(d.error);
+  await startProfileCloudUpload('/api/cloud/upload_title', { id: titleId }, uid);
   log('Cloud backup uploading all saves in ' + titleId + '...');
   await waitCloudUploadDone();
   cloudBusy = false;

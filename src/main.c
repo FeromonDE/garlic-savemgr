@@ -167,6 +167,8 @@
  char g_mount_point[MAX_PATH_LEN] = {0};
  int g_mounted = 0;
  static int g_mounted_idx = -1;
+ static int g_mounted_usb_folder = 0;
+ static char g_mounted_uid[16];
  static char g_mount_error[512] = {0};
  char g_local_copy[MAX_PATH_LEN] = {0};
  static uint8_t g_sealed_key[96] = {0};
@@ -1888,6 +1890,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          snprintf(g_encrypted_name, sizeof(g_encrypted_name), "%s", s->save_name);
          g_mounted = 1;
          g_mounted_idx = idx;
+         snprintf(g_mounted_uid, sizeof(g_mounted_uid), "%s", s->user_id);
          return 0;
      }
      snprintf(g_mount_error, sizeof(g_mount_error),
@@ -1901,13 +1904,15 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
  int unmount_save(void) {
      if (!g_mounted) return -1;
 
-     UmountOpt uopt;
-     memset(&uopt, 0, sizeof(uopt));
-     sceFsInitUmountSaveDataOpt(&uopt);
-     int ret = sceFsUmountSaveData(&uopt, g_mount_point, 0, 0);
-     if (ret < 0) {
-         logprintf("[GarlicMgr] Native save unmount failed: 0x%x\n",ret);
-         return ret;
+     if (!g_mounted_usb_folder) {
+         UmountOpt uopt;
+         memset(&uopt, 0, sizeof(uopt));
+         sceFsInitUmountSaveDataOpt(&uopt);
+         int ret = sceFsUmountSaveData(&uopt, g_mount_point, 0, 0);
+         if (ret < 0) {
+             logprintf("[GarlicMgr] Native save unmount failed: 0x%x\n", ret);
+             return ret;
+         }
      }
      sync();
 
@@ -1920,6 +1925,8 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
 
      g_mounted = 0;
      g_mounted_idx = -1;
+     g_mounted_usb_folder = 0;
+     g_mounted_uid[0] = 0;
      g_mounted_path[0] = 0;
      g_mount_point[0] = 0;
      g_local_copy[0] = 0;
@@ -3699,8 +3706,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
 
      int nfiles = 0, nallocs = 0;
      for (int i = 0; i < g_save_count; i++) {
-         if (g_saves[i].is_usb || strcmp(g_saves[i].title_id, title_id) != 0 ||
-             strcmp(g_saves[i].user_id, uid) != 0) continue;
+         if (!uid[0] || !system_title_save(&g_saves[i], title_id, uid)) continue;
          struct stat fst;
          if (stat(g_saves[i].path, &fst) < 0 || !S_ISREG(fst.st_mode)) continue;
 
@@ -4921,7 +4927,8 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      http_json(sock, "{\"ok\":true}");
  }
 
- static void cloud_send_package_response(int sock, const char *filename, const char *folder, const mem_buf_t *pkg) {
+ static void cloud_send_package_response(int sock, const char *filename, const char *folder,
+                                         const char *uid, const mem_buf_t *pkg) {
      char hdr[1024], encoded[120];
      size_t used = 0;
      for (const unsigned char *p = (const unsigned char *)folder; *p; p++)
@@ -4933,10 +4940,12 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          "Content-Disposition: attachment; filename=\"%s\"\r\n"
          "Content-Length: %zu\r\n"
          "Access-Control-Allow-Origin: *\r\n"
-         "Access-Control-Expose-Headers: Content-Disposition, X-Garlic-Profile\r\n"
+         "Access-Control-Expose-Headers: Content-Disposition, X-Garlic-Profile, X-Garlic-Profile-Id\r\n"
          "X-Garlic-Profile: %s\r\n"
+         "X-Garlic-Profile-Id: %s\r\n"
+         "Cache-Control: no-store\r\n"
          "Connection: close\r\n\r\n",
-         filename, pkg->len, encoded);
+         filename, pkg->len, encoded, uid);
      send(sock, hdr, hlen, 0);
      send_all_fd(sock, pkg->data, pkg->len);
  }
@@ -4966,7 +4975,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          "{\"config_ok\":%s,\"enabled\":%s,\"provider\":\"%s\",\"drive_mode\":\"%s\","
          "\"host\":\"%s\",\"port\":%d,"
          "\"remote_path\":\"%s\",\"use_tls\":%s,\"watch_count\":%d,"
-         "\"direct_drive_supported\":false,"
+         "\"direct_drive_supported\":false,\"profile_scoped_manual_backups\":true,"
          "\"running\":%s,\"progress\":%d,\"active\":\"%s\","
          "\"last_ok\":%s,\"last_error\":\"%s\",\"last_remote\":\"%s\","
          "\"config_error\":\"%s\"}",
@@ -5199,6 +5208,19 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      return 1;
  }
 
+ static int require_archive_profile(int sock, const char *url, char uid[16]) {
+     if (request_id(url, "uid", uid, 16) == 1 && valid_profile_id(uid)) return 1;
+     http_json(sock, "{\"error\":\"Select a console profile before exporting or backing up saves\"}");
+     return 0;
+ }
+
+ static int read_archive_title_selection(int sock, const char *url, char title[32], char uid[16]) {
+     if (!read_title_selection(sock, url, title, uid)) return 0;
+     if (uid[0]) return 1;
+     http_json(sock, "{\"error\":\"Select a console profile before exporting or backing up saves\"}");
+     return 0;
+ }
+
  static int read_import_profile(int sock, const char *url, char uid[16]) {
      int has_uid = request_id(url, "uid", uid, 16);
      if (has_uid == 0) {
@@ -5225,7 +5247,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
 
  static void cloud_begin_upload_title(int sock, const char *url) {
      char tid[32], uid[16];
-     if (!read_title_selection(sock, url, tid, uid)) return;
+     if (!read_archive_title_selection(sock, url, tid, uid)) return;
      char mode[16] = "enc";
      char *mp = strstr(url, "mode=");
      if (mp) url_param_decode(mp + 5, mode, sizeof(mode));
@@ -5259,6 +5281,8 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
  }
 
  static void cloud_begin_upload_save(int sock, const char *url) {
+     char uid[16];
+     if (!require_archive_profile(sock, url, uid)) return;
      char mode[16] = "enc";
      char *mp = strstr(url, "mode=");
      if (mp) url_param_decode(mp + 5, mode, sizeof(mode));
@@ -6135,6 +6159,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              snprintf(g_mount_point, sizeof(g_mount_point), "%s", browse_root);
              g_mounted = 1;
              g_mounted_idx = idx;
+             g_mounted_usb_folder = 1;
              g_mounted_path[0] = 0;
              g_local_copy[0] = 0;
              ps5param_clear_cache();
@@ -6152,6 +6177,12 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
                  return;
              }
              browse_root = g_mount_point;
+         }
+
+         if (g_saves[idx].user_id[0]) {
+             snprintf(g_mounted_uid, sizeof(g_mounted_uid), "%s", g_saves[idx].user_id);
+         } else {
+             request_id(url, "uid", g_mounted_uid, sizeof(g_mounted_uid));
          }
 
          /* Parse param.sfo properly using key-value parser */
@@ -6457,6 +6488,8 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      /* GET /api/download_raw?idx=N -> stream raw save image (no mount needed) */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/download_raw", 17) == 0) {
          scan_saves();
+         char uid[16];
+         if (!require_archive_profile(sock, url, uid)) return;
          int idx = selected_save(url);
          if (idx < 0 || idx >= g_save_count) {
              http_json(sock, "{\"error\":\"Invalid index\"}");
@@ -6503,8 +6536,11 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
                  "Content-Type: application/zip\r\n"
                  "Content-Disposition: attachment; filename=\"%s\"\r\n"
                  "Access-Control-Allow-Origin: *\r\n"
+                 "Access-Control-Expose-Headers: Content-Disposition, X-Garlic-Profile-Id\r\n"
+                 "X-Garlic-Profile-Id: %s\r\n"
+                 "Cache-Control: no-store\r\n"
                  "Connection: close\r\n"
-                 "\r\n", zip_name);
+                 "\r\n", zip_name, uid);
              send(sock, hdr, hlen, 0);
              zip_send_files(sock, zfiles, nfiles, iobuf);
          } else {
@@ -6521,8 +6557,11 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
                  "Content-Disposition: attachment; filename=\"%s\"\r\n"
                  "Content-Length: %lld\r\n"
                  "Access-Control-Allow-Origin: *\r\n"
+                 "Access-Control-Expose-Headers: Content-Disposition, X-Garlic-Profile-Id\r\n"
+                 "X-Garlic-Profile-Id: %s\r\n"
+                 "Cache-Control: no-store\r\n"
                  "Connection: close\r\n"
-                 "\r\n", s->save_name, (long long)st.st_size);
+                 "\r\n", s->save_name, (long long)st.st_size, uid);
              send(sock, hdr, hlen, 0);
              char *buf = iobuf;
              ssize_t nr;
@@ -6534,8 +6573,17 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      }
 
      /* GET /api/download -> decrypted ZIP stream */
-     if (strcmp(method, "GET") == 0 && strcmp(url, "/api/download") == 0) {
+     if (strcmp(method, "GET") == 0 &&
+         (!strcmp(url, "/api/download") || !strncmp(url, "/api/download?", 14))) {
          if (!g_mounted) { http_json(sock, "{\"error\":\"No save mounted\"}"); return; }
+         char uid[16];
+         if (g_mounted_uid[0] || strchr(url, '?')) {
+             if (!require_archive_profile(sock, url, uid)) return;
+             if (strcmp(uid, g_mounted_uid) != 0) {
+                 http_json(sock, "{\"error\":\"Open the save in the selected profile again before exporting\"}");
+                 return;
+             }
+         }
          char metadata[CHIVES_MAX_JSON];
          const char *image = g_local_copy[0] ? g_local_copy : g_mounted_path;
          const char *export_metadata = NULL;
@@ -6553,8 +6601,11 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              "HTTP/1.1 200 OK\r\n"
              "Content-Type: application/zip\r\n"
              "Access-Control-Allow-Origin: *\r\n"
+             "Access-Control-Expose-Headers: X-Garlic-Profile-Id\r\n"
+             "X-Garlic-Profile-Id: %s\r\n"
+             "Cache-Control: no-store\r\n"
              "Connection: close\r\n"
-             "\r\n");
+             "\r\n", g_mounted_uid);
          send(sock, hdr, hlen, 0);
          zip_send(sock, g_mount_point, export_metadata, g_encrypted_name);
          return;
@@ -6860,7 +6911,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      /* GET /api/cloud/package_title?id=<title_id> -> encrypted ZIP for browser Drive upload */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/cloud/package_title", 24) == 0) {
          char tid[32], uid[16];
-         if (!read_title_selection(sock, url, tid, uid)) return;
+         if (!read_archive_title_selection(sock, url, tid, uid)) return;
 
          mem_buf_t pkg;
          char filename[256], folder[40], err[256] = {0};
@@ -6871,13 +6922,15 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              http_json(sock, json);
              return;
          }
-         cloud_send_package_response(sock, filename, folder, &pkg);
+         cloud_send_package_response(sock, filename, folder, uid, &pkg);
          free(pkg.data);
          return;
      }
 
      /* GET /api/cloud/package?idx=N -> encrypted ZIP for browser Drive upload */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/cloud/package", 18) == 0) {
+         char uid[16];
+         if (!require_archive_profile(sock, url, uid)) return;
          mem_buf_t pkg;
          char filename[256], folder[40], err[256] = {0};
          if (cloud_package_single(url, iobuf, &pkg, filename, sizeof(filename), folder, err, sizeof(err)) < 0) {
@@ -6887,7 +6940,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              http_json(sock, json);
              return;
          }
-         cloud_send_package_response(sock, filename, folder, &pkg);
+         cloud_send_package_response(sock, filename, folder, uid, &pkg);
          free(pkg.data);
          return;
      }
@@ -9408,7 +9461,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      /* GET /api/export_title?id=<title_id> -> zip all saves for a title */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/export_title", 17) == 0 && url[17] != '_') {
          char tid[32], uid[16];
-         if (!read_title_selection(sock, url, tid, uid)) return;
+         if (!read_archive_title_selection(sock, url, tid, uid)) return;
          scan_saves();
          if (!check_title_profile(sock, tid, uid)) return;
          kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
@@ -9432,7 +9485,10 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              "Content-Type: application/zip\r\n"
              "Content-Disposition: attachment; filename=\"%s\"\r\n"
              "Access-Control-Allow-Origin: *\r\n"
-             "Connection: close\r\n\r\n", zip_name);
+             "Access-Control-Expose-Headers: Content-Disposition, X-Garlic-Profile-Id\r\n"
+             "X-Garlic-Profile-Id: %s\r\n"
+             "Cache-Control: no-store\r\n"
+             "Connection: close\r\n\r\n", zip_name, uid);
          send(sock, hdr, hlen, 0);
          zip_send_files(sock, files, nfiles, iobuf);
          cloud_free_title_files(names, allocs, nfiles, nallocs, files);
@@ -9442,7 +9498,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      /* GET /api/export_title_dec?id=<title_id> -> mount each save, zip decrypted contents */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/export_title_dec", 21) == 0) {
          char tid[32], uid[16];
-         if (!read_title_selection(sock, url, tid, uid)) return;
+         if (!read_archive_title_selection(sock, url, tid, uid)) return;
          scan_saves();
          if (!check_title_profile(sock, tid, uid)) return;
          kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
@@ -9654,7 +9710,10 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              "Content-Type: application/zip\r\n"
              "Content-Disposition: attachment; filename=\"%s\"\r\n"
              "Access-Control-Allow-Origin: *\r\n"
-             "Connection: close\r\n\r\n", zip_name);
+             "Access-Control-Expose-Headers: Content-Disposition, X-Garlic-Profile-Id\r\n"
+             "X-Garlic-Profile-Id: %s\r\n"
+             "Cache-Control: no-store\r\n"
+             "Connection: close\r\n\r\n", zip_name, uid);
          send(sock, hdr, hlen, 0);
 
          uint32_t offset = 0;

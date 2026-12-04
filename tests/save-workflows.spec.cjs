@@ -133,6 +133,7 @@ test('decrypted ZIP download reports a JSON error and can be retried', async ({ 
       ? json(route, { error: message })
       : route.fulfill({
         contentType: 'application/zip',
+        headers: { 'X-Garlic-Profile-Id': '18c60ea3' },
         body: storedZip([['game.details', 'mapName=gizeh']]),
       }),
   });
@@ -402,6 +403,7 @@ test('Drive backups use separate profile folders and reuse them', async ({ page 
   const filenames = [first, second, repeat, legacy];
   const profiles = ['Player-One', 'Player_Two', 'Player-One', ''];
   const ids = filenames.map((filename, i) => profiles[i] ? filename + '@' + Buffer.from(profiles[i]).toString('hex') : filename);
+  let manualProfile = '';
   const acknowledged = [];
   const folders = [];
   const uploads = [];
@@ -444,7 +446,10 @@ test('Drive backups use separate profile folders and reuse them', async ({ page 
     } }),
     '/api/cloud/package_title': route => route.fulfill({
       contentType: 'application/zip',
-      headers: { 'X-Garlic-Profile': '%50%6C%61%79%65%72%2D%4F%6E%65' },
+      headers: manualProfile ? {
+        'X-Garlic-Profile': '%50%6C%61%79%65%72%2D%4F%6E%65',
+        'X-Garlic-Profile-Id': manualProfile,
+      } : {},
       body: storedZip([['PPSA01234/sdimg_SAVE', Buffer.from([2, 0])]]),
     }),
     '/api/cloud/queue': route => json(route, { queue: ids.map((id, i) => ({
@@ -462,9 +467,15 @@ test('Drive backups use separate profile folders and reuse them', async ({ page 
   await page.evaluate(async title => {
     driveAccessToken = async () => 'test-token';
     await drainDriveQueue(true);
-    await googleDriveBackup('/api/cloud/package_title' + profileQuery({ id: title }),
-      'manual.zip', 'profile saves', title);
   }, title);
+  const manualBackup = () => page.evaluate(title => googleDriveBackup(
+    '/api/cloud/package_title' + profileQuery({ id: title }), 'manual.zip', 'profile saves', title), title);
+  await expect(manualBackup()).rejects.toThrow('did not confirm the selected profile');
+  manualProfile = '10000001';
+  await expect(manualBackup()).rejects.toThrow('did not confirm the selected profile');
+  manualProfile = '18c60ea3';
+  await manualBackup();
+
 
   expect(folders.map(f => [f.name, f.parents[0]])).toEqual([
     [title, 'configured-folder'],
@@ -492,15 +503,18 @@ test('browse and title operations use the selected console profile', async ({ pa
     { uid: '', save_name: 'LEGACY_USB', usb: true },
   ].map(s => ({ title_id: title, type: 'ps5', title_name: 'Shared game', ...s }));
   const requests = [];
+  let archiveProfile = second;
+  let scopedServer = false;
   const record = (url) => requests.push([url.pathname, Object.fromEntries(url.searchParams)]);
   const success = (route, url) => {
     record(url);
-    return json(route, { ok: true, copied: 1, deleted: 1, last_ok: true, path: '/usb' });
+    return json(route, { ok: true, copied: 1, deleted: 1, last_ok: true, profile_scoped_manual_backups: scopedServer, path: '/usb' });
   };
   const archive = (route, url) => {
     record(url);
     return route.fulfill({
       contentType: 'application/zip',
+      headers: { 'X-Garlic-Profile-Id': archiveProfile },
       body: storedZip([[title + '/sdimg_SAVE', Buffer.from([2, 0])]]),
     });
   };
@@ -533,6 +547,18 @@ test('browse and title operations use the selected console profile', async ({ pa
   const visibleUsb = await page.evaluate(() => S.filter(s => s.usb && saveVisibleForProfile(s, curUid))
     .map(s => s.save_name));
   expect(visibleUsb).toEqual(['SECOND_USB', 'LEGACY_USB']);
+
+  archiveProfile = first;
+  for (const decrypted of [false, true]) {
+    await expect(page.evaluate(({ title, decrypted }) => bulkExportTitle(title, decrypted), { title, decrypted }))
+      .rejects.toThrow('did not confirm the selected profile');
+  }
+  await expect(page.evaluate(({ title }) => startProfileCloudUpload('/api/cloud/upload_title', { id: title }, curUid), { title }))
+    .rejects.toThrow('cannot confirm profile-scoped cloud backups');
+  expect(requests.some(([route]) => route === '/api/cloud/upload_title')).toBe(false);
+  requests.splice(1);
+  scopedServer = true;
+  archiveProfile = second;
 
   await page.evaluate(async ({ title }) => {
     showConfirmModal = async () => true;

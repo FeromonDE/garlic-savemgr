@@ -36,6 +36,7 @@ window.GARLIC_I18N['zh-CN'] = {
     'saves.select_usb': '选择 USB',
     'saves.tip': '提示：将文件拖入到已挂载的存档中即可添加或替换文件',
     'saves.usb_none': '未检测到 USB 设备',
+    'saves.export_profile': '用户 {profile}',
     'saves.usb_checking': '正在检测 USB 设备...',
     'saves.usb_failed': '检测 USB 设备失败',
     'drop.decrypt': '拖入加密存档文件',
