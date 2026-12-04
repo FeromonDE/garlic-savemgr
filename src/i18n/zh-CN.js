@@ -159,6 +159,7 @@ window.GARLIC_I18N['zh-CN'] = {
     'editor.edit_byte': '编辑 0x{offset} 处的字节（十六进制）：',
     'editor.discard_changes': '有未保存的更改，是否放弃？',
     'confirm.overwrite_save': '将要覆盖现有存档，确定继续吗？',
+    'confirm.delete_profile_title': '删除用户 {profile} 的 {title} 存档？此操作无法撤销。',
     'confirm.delete_title': '删除 {title} 的全部存档？此操作无法撤回。',
     'confirm.import_all': '将 {title} 的 {count} 个存档导入系统？',
     'confirm.some_overwritten': '部分存档已存在，将被覆盖。',

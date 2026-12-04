@@ -102,22 +102,22 @@ function json(route, body) {
   return route.fulfill({ contentType: 'application/json', body: JSON.stringify(body) });
 }
 
-async function openApp(page, handlers = {}) {
+async function openApp(page, handlers = {}, uid = '18c60ea3') {
   await page.route('http://savemgr.local/**', async route => {
     const url = new URL(route.request().url());
     if (url.pathname === '/' || url.pathname === '/index.html')
       return route.fulfill({ contentType: 'text/html', body: ui });
+    const handler = handlers[url.pathname];
+    if (handler) return handler(route, url);
     if (url.pathname === '/api/users')
       return json(route, { users: [{ id: '18c60ea3', name: 'test-user' }] });
     if (url.pathname === '/api/saves') return json(route, { saves: [] });
     if (url.pathname === '/api/transfer_begin')
       return json(route, { ok: true, id: '0123456789abcdef' });
-    const handler = handlers[url.pathname];
-    if (handler) return handler(route, url);
     return json(route, { ok: true });
   });
   await page.goto('/');
-  await page.waitForFunction(() => typeof encDrop === 'function' && curUid === '18c60ea3');
+  await page.waitForFunction(uid => typeof encDrop === 'function' && curUid === uid, uid);
 }
 
 async function openEncrypt(page) {
@@ -393,7 +393,7 @@ test('decrypted folder import passes SFO geometry into PFS creation', async ({ p
   await expect(page.locator('#log')).toContainText('Import complete: PPSA25642/AchievementsSaveData (new)');
 });
 
-test('automatic Drive backups use separate profile folders and reuse them', async ({ page }) => {
+test('Drive backups use separate profile folders and reuse them', async ({ page }) => {
   const title = 'PPSA01234';
   const first = `20261204-143025_${title}_10000000_auto_enc`;
   const second = `20261204-143025_${title}_10000001_auto_enc`;
@@ -442,6 +442,11 @@ test('automatic Drive backups use separate profile folders and reuse them', asyn
       backup_targets: { google_drive: { enabled: true } },
       google_drive: { mode: 'browser', folder_id: 'configured-folder' },
     } }),
+    '/api/cloud/package_title': route => route.fulfill({
+      contentType: 'application/zip',
+      headers: { 'X-Garlic-Profile': '%50%6C%61%79%65%72%2D%4F%6E%65' },
+      body: storedZip([['PPSA01234/sdimg_SAVE', Buffer.from([2, 0])]]),
+    }),
     '/api/cloud/queue': route => json(route, { queue: ids.map((id, i) => ({
       id, filename: filenames[i], profile_folder: profiles[i],
     })) }),
@@ -454,10 +459,12 @@ test('automatic Drive backups use separate profile folders and reuse them', asyn
       return json(route, { ok: true });
     },
   });
-  await page.evaluate(() => {
+  await page.evaluate(async title => {
     driveAccessToken = async () => 'test-token';
-    return drainDriveQueue(true);
-  });
+    await drainDriveQueue(true);
+    await googleDriveBackup('/api/cloud/package_title' + profileQuery({ id: title }),
+      'manual.zip', 'profile saves', title);
+  }, title);
 
   expect(folders.map(f => [f.name, f.parents[0]])).toEqual([
     [title, 'configured-folder'],
@@ -469,6 +476,86 @@ test('automatic Drive backups use separate profile folders and reuse them', asyn
     [second + '.zip', 'folder-3'],
     [repeat + '.zip', 'folder-2'],
     [legacy + '.zip', 'configured-folder'],
+    ['manual.zip', 'folder-2'],
   ]);
   expect(acknowledged).toEqual(ids);
+});
+
+test('browse and title operations use the selected console profile', async ({ page }) => {
+  const title = 'PPSA01234';
+  const first = '10000000', second = '10000001';
+  const saves = [
+    { uid: first, save_name: 'FIRST_SYSTEM' },
+    { uid: second, save_name: 'SECOND_SYSTEM' },
+    { uid: first, save_name: 'FIRST_USB', usb: true },
+    { uid: second, save_name: 'SECOND_USB', usb: true },
+    { uid: '', save_name: 'LEGACY_USB', usb: true },
+  ].map(s => ({ title_id: title, type: 'ps5', title_name: 'Shared game', ...s }));
+  const requests = [];
+  const record = (url) => requests.push([url.pathname, Object.fromEntries(url.searchParams)]);
+  const success = (route, url) => {
+    record(url);
+    return json(route, { ok: true, copied: 1, deleted: 1, last_ok: true, path: '/usb' });
+  };
+  const archive = (route, url) => {
+    record(url);
+    return route.fulfill({
+      contentType: 'application/zip',
+      body: storedZip([[title + '/sdimg_SAVE', Buffer.from([2, 0])]]),
+    });
+  };
+  await openApp(page, {
+    '/api/users': route => json(route, { users: [
+      { id: first, name: 'First' },
+      { id: second, name: 'Second' },
+    ] }),
+    '/api/saves': route => json(route, { saves }),
+    '/api/unmount': success,
+    '/api/export_title': archive,
+    '/api/export_title_dec': archive,
+    '/api/dump_title_usb': success,
+    '/api/dump_title_dec_usb': success,
+    '/api/delete_title': success,
+    '/api/import_usb_save': success,
+    '/api/cloud/upload_title': success,
+    '/api/cloud/status': success,
+    '/api/settings/cloud': route => json(route, { config: { provider: 'ftp' } }),
+  }, first);
+  await expect(page.locator('#svs')).toContainText('FIRST_SYSTEM');
+  await expect(page.locator('#svs')).not.toContainText('SECOND_SYSTEM');
+
+  await page.evaluate(async ({ second }) => {
+    mt = true;
+    await selectUser(second);
+  }, { second });
+  await expect(page.locator('#svs')).toContainText('SECOND_SYSTEM');
+  await expect(page.locator('#svs')).not.toContainText('FIRST_SYSTEM');
+  const visibleUsb = await page.evaluate(() => S.filter(s => s.usb && saveVisibleForProfile(s, curUid))
+    .map(s => s.save_name));
+  expect(visibleUsb).toEqual(['SECOND_USB', 'LEGACY_USB']);
+
+  await page.evaluate(async ({ title }) => {
+    showConfirmModal = async () => true;
+    await bulkExportTitle(title, false);
+    await bulkExportTitle(title, true);
+    await dumpTitleUsb(title, 0, false);
+    await dumpTitleUsb(title, 0, true);
+    await bulkCloudBackupTitle(title);
+    await importAllUsb(title);
+    await deleteTitle(title, true);
+    await deleteTitle(title);
+  }, { title });
+
+  expect(requests[0]).toEqual(['/api/unmount', {}]);
+  expect(requests.filter(([route]) => route !== '/api/cloud/status').slice(1)).toEqual([
+    ['/api/export_title', { id: title, uid: second }],
+    ['/api/export_title_dec', { id: title, uid: second }],
+    ['/api/dump_title_usb', { id: title, uid: second, usb: '0' }],
+    ['/api/dump_title_dec_usb', { id: title, uid: second, usb: '0' }],
+    ['/api/cloud/upload_title', { id: title, uid: second, mode: 'enc' }],
+    ['/api/import_usb_save', { idx: '3', uid: second }],
+    ['/api/import_usb_save', { idx: '4', uid: second }],
+    ['/api/delete_title', { id: title, uid: second, source: 'usb' }],
+    ['/api/delete_title', { id: title, uid: second }],
+  ]);
 });

@@ -1009,14 +1009,34 @@ function toggleUserDD() {
   ).join('');
 }
 
-function selectUser(uid) {
-  if (activeSaveTransfer) return;
-  if (onlineImporting) return;
+function profileQuery(params, uid = curUid) {
+  return '?' + new URLSearchParams({ ...params, uid }).toString();
+}
+
+function saveVisibleForProfile(save, uid) {
+  return save.uid === uid || (save.usb && !save.uid);
+}
+
+async function selectUser(uid) {
+  const user = users.find(u => u.id === uid);
+  if (!user || uid === curUid || bsy || bulkRunning || activeSaveTransfer || onlineImporting) return;
+  if (mt) {
+    bsy = true;
+    try {
+      await unmountIfNeeded();
+    } catch (e) {
+      log('Could not unmount the previous profile save: ' + e.message, 'err');
+      return;
+    } finally {
+      bsy = false;
+    }
+  }
   curUid = uid;
-  const u = users.find(x => x.id === uid);
   $('curuser').removeAttribute('data-i18n');
-  $('curuser').textContent = u ? u.name : uid;
+  $('curuser').textContent = user.name;
   $('userdd').classList.remove('open');
+  closeCtxMenu();
+  bulkSel.clear();
   si = -1; mt = null; cf = [];
   renderL(); renderTB(); renderCt(); updateDrawer();
 }
@@ -1164,7 +1184,7 @@ function renderGroup(g, h) {
 
 function renderL() {
   const ptype = platform === 'ps4' ? 'ps4' : 'ps5';
-  const filtered = S.map((s, i) => ({s, i})).filter(x => x.s.type === ptype && (x.s.usb || x.s.uid === curUid));
+  const filtered = S.map((s, i) => ({s, i})).filter(x => x.s.type === ptype && saveVisibleForProfile(x.s, curUid));
   if (!filtered.length) {
     $('svs').innerHTML = '<div class="empty">' + esc(t('saves.none', 'No {platform} saves found', {platform: ptype.toUpperCase()})) + '</div>';
     return;
@@ -2624,7 +2644,7 @@ async function encDropOne(files, folderName, aidv) {
   log('Creating ' + (isPS4 ? 'PS4' : 'PS5') + ' PFS image (' + fmtB(totalSize) + ' of files)...');
   $('ct').innerHTML = '<div class="drop"><div class="dlbl">' + t('status.creating_pfs', 'Creating PFS image...') + '</div></div>';
   if (native >= 0) {
-    const r = await fetch('/api/mount_copy?idx=' + native);
+    const r = await fetch('/api/mount_copy' + profileQuery({ idx: native }));
     const d = await r.json();
     if (d.error) throw new Error(d.error);
     log('Rebuilding in a copy of the existing console save', 'ok');
@@ -3313,7 +3333,7 @@ async function mountBrw(i) {
   const s = S[i];
   try {
     log('Mounting ' + s.title_id + '/' + s.save_name + '...');
-    let r = await fetch('/api/mount?idx=' + i);
+    let r = await fetch('/api/mount' + profileQuery({ idx: i }));
     let d = await r.json();
     if (d.error) { log('Mount failed: ' + d.error, 'err'); bsy = false; renderCt(); return }
     mt = true;
@@ -3330,7 +3350,7 @@ async function mountBrw(i) {
       const result = await showSfoModal({anyway: false});
       if (result && result.type === 'regen') {
         log('param.sfo regenerated', 'ok');
-        let r2 = await fetch('/api/mount?idx=' + i);
+        let r2 = await fetch('/api/mount' + profileQuery({ idx: i }));
         let d2 = await r2.json();
         if (!d2.error) {
           cf = d2.files || [];
@@ -3465,7 +3485,10 @@ function showTitleMenu(e, titleId, isUsb) {
     items += '<div onclick="showExportModal(\'' + tid + '\',true)">' + t('toolbar.export_decrypted', 'Export All Decrypted') + '</div>';
     items += '<div onclick="cloudBackupTitle(\'' + tid + '\')">' + t('toolbar.cloud_all', 'Cloud Backup All') + '</div>';
   }
-  items += '<div class="ctx-del" onclick="deleteTitle(\'' + tid + '\')">' + t('toolbar.delete_all', 'Delete All Saves') + '</div>';
+  if (!isUsb || S.some(s => s.usb && s.uid === curUid && s.title_id === titleId)) {
+    items += '<div class="ctx-del" onclick="deleteTitle(\'' + tid + '\',' + isUsb + ')">'
+      + t('toolbar.delete_all', 'Delete All Saves') + '</div>';
+  }
   m.innerHTML = items;
   m.style.left = e.clientX + 'px';
   m.style.top = e.clientY + 'px';
@@ -3477,6 +3500,7 @@ function showTitleMenu(e, titleId, isUsb) {
 
 async function showExportModal(titleId, decrypted) {
   closeCtxMenu();
+  const uid = curUid;
   const label = decrypted ? t('toolbar.export_decrypted', 'Export All Decrypted') : t('toolbar.export_all', 'Export All Saves');
   let usbHtml = '<div style="color:var(--dm);font-size:12px;margin-top:8px">' + t('saves.usb_checking', 'Checking USB drives...') + '</div>';
 
@@ -3496,7 +3520,7 @@ async function showExportModal(titleId, decrypted) {
     m.remove();
     const apiUrl = decrypted ? '/api/export_title_dec' : '/api/export_title';
     log((decrypted ? 'Exporting all decrypted saves for ' : 'Exporting all saves for ') + titleId + '...');
-    window.location.href = apiUrl + '?id=' + encodeURIComponent(titleId);
+    window.location.href = apiUrl + profileQuery({ id: titleId }, uid);
   };
   m.querySelector('#emCancel').onclick = () => m.remove();
 
@@ -3507,7 +3531,10 @@ async function showExportModal(titleId, decrypted) {
     if (!el) return;
     if (d.usb && d.usb.length > 0) {
       el.innerHTML = '<div style="font-size:11px;color:var(--dm);margin-bottom:6px;text-transform:uppercase;letter-spacing:1px">' + t('toolbar.dump_usb', 'Dump to USB') + '</div>'
-        + d.usb.map(u => '<button class="btn" style="width:100%;margin-bottom:6px;background:var(--bd);color:var(--tx)" onclick="dumpTitleUsb(\'' + titleId.replace(/'/g, "\\'") + '\',' + u + ',' + decrypted + ')">USB ' + u + '</button>').join('');
+        + d.usb.map(u => '<button class="btn" style="width:100%;margin-bottom:6px" data-export-usb="' + Number(u) + '">USB ' + Number(u) + '</button>').join('');
+      el.querySelectorAll('[data-export-usb]').forEach(button => {
+        button.onclick = () => dumpTitleUsb(titleId, Number(button.dataset.exportUsb), decrypted, uid);
+      });
     } else {
       el.innerHTML = '<div style="color:var(--dm);font-size:12px">' + t('saves.usb_none', 'No USB drives detected') + '</div>';
     }
@@ -3517,13 +3544,13 @@ async function showExportModal(titleId, decrypted) {
   }
 }
 
-async function dumpTitleUsb(titleId, usbNum, decrypted) {
+async function dumpTitleUsb(titleId, usbNum, decrypted, uid = curUid) {
   const m = document.getElementById('exportModal');
   if (m) m.remove();
   const apiUrl = decrypted ? '/api/dump_title_dec_usb' : '/api/dump_title_usb';
   log((decrypted ? 'Dumping decrypted saves for ' : 'Dumping saves for ') + titleId + ' to USB ' + usbNum + '...');
   try {
-    const r = await fetch(apiUrl + '?id=' + encodeURIComponent(titleId) + '&usb=' + usbNum);
+    const r = await fetch(apiUrl + profileQuery({ id: titleId, usb: usbNum }, uid));
     const d = await r.json();
     if (d.error) { log('Dump failed: ' + d.error, 'err'); return; }
     log('Dumped ' + d.copied + ' save(s) to ' + d.path, 'ok');
@@ -3542,7 +3569,7 @@ async function showDumpAllUsbModal() {
   m.innerHTML =
     '<div style="background:var(--s1);border:1px solid var(--bd);border-radius:12px;padding:24px;max-width:400px;width:90%">'
     + '<div style="font-size:14px;font-weight:700;color:var(--tx);margin-bottom:8px">Dump All Saves to USB</div>'
-    + '<div style="font-size:11px;color:var(--dm);margin-bottom:16px">Copies every encrypted save for all titles to the selected USB drive.</div>'
+    + '<div style="font-size:11px;color:var(--dm);margin-bottom:16px">Copies the selected profile’s encrypted saves to the USB drive.</div>'
     + '<div id="daUsb">' + usbHtml + '</div>'
     + '<button class="btn red" style="width:100%;margin-top:12px" onclick="this.closest(\'#dumpAllModal\').remove()">Cancel</button>'
     + '</div>';
@@ -3568,6 +3595,7 @@ async function showDumpAllUsbModal() {
 async function dumpAllUsb(usbNum) {
   const m = document.getElementById('dumpAllModal');
   if (m) m.remove();
+  const uid = curUid;
   const titles = visibleBulkTitles();
   if (!titles.length) { log('No saves to dump', 'err'); return; }
   bulkRunning = true;
@@ -3580,7 +3608,7 @@ async function dumpAllUsb(usbNum) {
     const tid = titles[n];
     log('[' + (n + 1) + '/' + titles.length + '] ' + tid);
     try {
-      const r = await fetch('/api/dump_title_usb?id=' + encodeURIComponent(tid) + '&usb=' + usbNum);
+      const r = await fetch('/api/dump_title_usb' + profileQuery({ id: tid, usb: usbNum }, uid));
       const d = await r.json();
       if (d.error) { log('  Failed: ' + d.error, 'err'); fail++; continue; }
       totalCopied += d.copied || 0;
@@ -3601,20 +3629,30 @@ async function dumpAllUsb(usbNum) {
   load();
 }
 
-async function deleteTitle(titleId) {
+async function deleteTitle(titleId, isUsb = false) {
   closeCtxMenu();
-  const ok = await showConfirmModal(t('confirm.delete_title', 'Delete all saves for {title}? This cannot be undone.', {title: esc(titleId)}));
+  if (bsy) return;
+  const uid = curUid;
+  const nickname = users.find(u => u.id === uid)?.name || uid;
+  const ok = await showConfirmModal(t('confirm.delete_profile_title',
+    'Delete saves for {title} from profile {profile}? This cannot be undone.',
+    { title: esc(titleId), profile: esc(nickname) }));
   if (!ok) return;
-  log('Deleting all saves for ' + titleId + '...');
+  bsy = true; renderTB();
   try {
-    const r = await fetch('/api/delete_title?id=' + encodeURIComponent(titleId));
+    await unmountIfNeeded();
+    const params = isUsb ? { id: titleId, source: 'usb' } : { id: titleId };
+    const r = await fetch('/api/delete_title' + profileQuery(params, uid));
     const d = await r.json();
-    if (d.error) { log('Delete failed: ' + d.error, 'err'); return; }
+    if (d.error) throw new Error(d.error);
     log('Deleted ' + d.deleted + ' save(s) for ' + titleId, 'ok');
-    si = -1; mt = null; cf = [];
-    load();
+    if (d.failed) log(d.failed + ' save(s) could not be deleted', 'err');
+    si = -1; cf = [];
+    await load();
   } catch(e) {
     log('Delete failed: ' + e.message, 'err');
+  } finally {
+    bsy = false; renderTB(); renderCt();
   }
 }
 
@@ -3669,9 +3707,11 @@ async function importSingleUsb(idx) {
 async function importAllUsb(titleId) {
   closeCtxMenu();
   if (bsy) return;
-  const usbSaves = S.map((s, i) => ({s, i})).filter(x => x.s.usb && x.s.title_id === titleId);
+  const uid = curUid;
+  const usbSaves = S.map((s, i) => ({s, i})).filter(x => x.s.usb && x.s.title_id === titleId
+    && saveVisibleForProfile(x.s, uid));
   if (usbSaves.length === 0) { log('No USB saves found for ' + titleId, 'err'); return; }
-  const existingAny = usbSaves.some(x => S.some((s2, j) => j !== x.i && !s2.usb && s2.title_id === x.s.title_id && s2.save_name === x.s.save_name));
+  const existingAny = usbSaves.some(x => S.some((s2, j) => j !== x.i && !s2.usb && s2.uid === uid && s2.title_id === x.s.title_id && s2.save_name === x.s.save_name));
   const msg = t('confirm.import_all', 'Import {count} save(s) for {title} to system?', {count: usbSaves.length, title: esc(titleId)})
     + (existingAny ? '<br><br>' + t('confirm.some_overwritten', 'Some saves already exist and will be overwritten.') : '');
   const ok = await showConfirmModal(msg, t('toolbar.import_all', 'Import All'), t('common.cancel', 'Cancel'));
@@ -3681,7 +3721,7 @@ async function importAllUsb(titleId) {
   for (const x of usbSaves) {
     try {
       log('Importing ' + x.s.save_name + '...');
-      const r = await fetch('/api/import_usb_save?idx=' + x.i + '&uid=' + encodeURIComponent(curUid));
+      const r = await fetch('/api/import_usb_save' + profileQuery({ idx: x.i }, uid));
       const d = await r.json();
       if (d.error) throw new Error(d.error);
       imported++;
@@ -3700,14 +3740,15 @@ async function importAllUsb(titleId) {
 
 async function deleteCurrentSave() {
   if (bsy || si < 0) return;
-  const s = S[si];
+  const idx = si, uid = curUid;
+  const s = S[idx];
   const ok = await showConfirmModal(t('confirm.delete_save', 'Delete {save}? This cannot be undone.', {save: esc(s.title_id + '/' + s.save_name)}));
   if (!ok) return;
   bsy = true; renderTB();
   try {
-    if (mt) { await fetch('/api/unmount'); mt = false; }
+    await unmountIfNeeded();
     log('Deleting ' + s.title_id + '/' + s.save_name + '...');
-    const r = await fetch('/api/delete_save?idx=' + si);
+    const r = await fetch('/api/delete_save' + profileQuery({ idx }, uid));
     const d = await r.json();
     if (d.error) throw new Error(d.error);
     log('Deleted ' + s.save_name, 'ok');
@@ -3722,19 +3763,25 @@ async function deleteCurrentSave() {
 
 async function deleteSave(idx) {
   closeCtxMenu();
+  if (bsy || !S[idx]) return;
+  const uid = curUid;
   const s = S[idx];
   const ok = await showConfirmModal(t('confirm.delete_save', 'Delete {save}? This cannot be undone.', {save: esc(s.title_id + '/' + s.save_name)}));
   if (!ok) return;
+  bsy = true; renderTB();
   try {
+    await unmountIfNeeded();
     log('Deleting ' + s.title_id + '/' + s.save_name + '...');
-    const r = await fetch('/api/delete_save?idx=' + idx);
+    const r = await fetch('/api/delete_save' + profileQuery({ idx }, uid));
     const d = await r.json();
     if (d.error) { log('Delete failed: ' + d.error, 'err'); return; }
     log('Deleted ' + s.save_name, 'ok');
     if (idx === si) { si = -1; mt = null; cf = []; }
-    load();
+    await load();
   } catch(e) {
     log('Delete failed: ' + e.message, 'err');
+  } finally {
+    bsy = false; renderTB(); renderCt();
   }
 }
 
@@ -4465,7 +4512,7 @@ async function dlBin() {
     await fetch('/api/unmount'); mt = false;
     log('Downloading encrypted save...');
     const isPS4 = s.type === 'ps4';
-    const r = await fetch('/api/download_raw?idx=' + si);
+    const r = await fetch('/api/download_raw' + profileQuery({ idx: si }));
     const b = await r.blob();
     const fname = isPS4 ? (s.title_id + '_' + s.save_name + '_enc.zip') : (s.title_id + '_' + s.save_name);
     dl(b, fname);
@@ -4619,7 +4666,7 @@ async function loadCloudConfigForAction() {
   return cfg;
 }
 
-async function googleDriveBackup(packageUrl, fallbackName, label) {
+async function googleDriveBackup(packageUrl, fallbackName, label, titleId) {
   const cfg = await loadCloudConfigForAction();
   const gd = cfg.google_drive || {};
   const targets = cfg.backup_targets || {};
@@ -4636,7 +4683,9 @@ async function googleDriveBackup(packageUrl, fallbackName, label) {
   const blob = await pr.blob();
   const filename = filenameFromDisposition(pr.headers.get('Content-Disposition'), fallbackName);
   log('Uploading ' + filename + ' (' + fmtB(blob.size) + ') to Google Drive...');
-  const result = await uploadBlobToDrive(blob, filename, cfg);
+  const encodedFolder = pr.headers.get('X-Garlic-Profile');
+  const profilePath = encodedFolder ? [titleId, decodeURIComponent(encodedFolder)] : [];
+  const result = await uploadBlobToDrive(blob, filename, cfg, profilePath);
   log('Google Drive upload complete' + (result.id ? ': ' + result.id : ''), 'ok');
   return true;
 }
@@ -4727,6 +4776,7 @@ async function cloudBackupSave(idx) {
   closeCtxMenu();
   if (cloudBusy || bsy || bulkRunning || idx < 0 || !S[idx] || S[idx].usb) return;
   const s = S[idx];
+  const uid = curUid;
   try {
     if (mt) {
       bsy = true; renderTB();
@@ -4736,13 +4786,13 @@ async function cloudBackupSave(idx) {
       bsy = false; renderTB();
     }
     const cfg = await loadCloudConfigForAction();
-    const handled = await googleDriveBackup('/api/cloud/package?idx=' + idx,
+    const handled = await googleDriveBackup('/api/cloud/package' + profileQuery({ idx }, uid),
       s.title_id + '_' + s.save_name + '_enc.zip',
-      s.title_id + '/' + s.save_name);
+      s.title_id + '/' + s.save_name, s.title_id);
     if (handled && !hasPs5BackupTargets(cfg)) return;
     cloudBusy = true;
     log('Starting cloud backup for ' + s.title_id + '/' + s.save_name + '...');
-    const r = await fetch('/api/cloud/upload?idx=' + idx + '&mode=enc');
+    const r = await fetch('/api/cloud/upload' + profileQuery({ idx, mode: 'enc' }, uid));
     const d = await r.json();
     if (d.error) throw new Error(d.error);
     log('Cloud backup running in background...');
@@ -4757,6 +4807,7 @@ async function cloudBackupSave(idx) {
 async function cloudBackupTitle(titleId) {
   closeCtxMenu();
   if (cloudBusy || bsy) return;
+  const uid = curUid;
   try {
     if (mt) {
       bsy = true; renderTB();
@@ -4766,13 +4817,13 @@ async function cloudBackupTitle(titleId) {
       bsy = false; renderTB();
     }
     const cfg = await loadCloudConfigForAction();
-    const handled = await googleDriveBackup('/api/cloud/package_title?id=' + encodeURIComponent(titleId),
+    const handled = await googleDriveBackup('/api/cloud/package_title' + profileQuery({ id: titleId }, uid),
       titleId + '_all_enc.zip',
-      'all saves in ' + titleId);
+      'profile saves in ' + titleId, titleId);
     if (handled && !hasPs5BackupTargets(cfg)) return;
     cloudBusy = true;
     log('Starting cloud backup for all saves in ' + titleId + '...');
-    const r = await fetch('/api/cloud/upload_title?id=' + encodeURIComponent(titleId) + '&mode=enc');
+    const r = await fetch('/api/cloud/upload_title' + profileQuery({ id: titleId, mode: 'enc' }, uid));
     const d = await r.json();
     if (d.error) throw new Error(d.error);
     log('Cloud backup running in background...');
@@ -4814,7 +4865,7 @@ async function dumpUsbTo(usbNum) {
   const s = S[si];
   try {
     log('Mounting & dumping decrypted ' + s.title_id + '/' + s.save_name + ' to USB ' + usbNum + '...');
-    const r = await fetch('/api/dump_usb?idx=' + si + '&usb=' + usbNum);
+    const r = await fetch('/api/dump_usb' + profileQuery({ idx: si, usb: usbNum }));
     const d = await r.json();
     if (d.error) throw new Error(d.error);
     log('Dumped decrypted save to ' + d.path, 'ok');
@@ -4869,15 +4920,17 @@ async function um() {
 /* ── Bulk export queue (sequential, web UI only) ───── */
 async function unmountIfNeeded() {
   if (!mt) return;
-  await fetch('/api/unmount');
+  const r = await fetch('/api/unmount');
+  const d = await r.json();
+  if (!r.ok || d.error) throw new Error(d.error || 'Unmount failed');
   mt = false; cf = [];
 }
 
-async function bulkExportTitle(titleId, decrypted) {
+async function bulkExportTitle(titleId, decrypted, uid = curUid) {
   await unmountIfNeeded();
   const apiUrl = decrypted ? '/api/export_title_dec' : '/api/export_title';
   log((decrypted ? 'Exporting all decrypted saves for ' : 'Exporting all saves for ') + titleId + '...');
-  const r = await fetch(apiUrl + '?id=' + encodeURIComponent(titleId));
+  const r = await fetch(apiUrl + profileQuery({ id: titleId }, uid));
   const ct = r.headers.get('Content-Type') || '';
   if (ct.indexOf('application/json') >= 0) {
     const d = await r.json();
@@ -4916,14 +4969,14 @@ function waitCloudUploadDone() {
   });
 }
 
-async function bulkCloudBackupTitle(titleId) {
+async function bulkCloudBackupTitle(titleId, uid = curUid) {
   await unmountIfNeeded();
-  const handled = await googleDriveBackup('/api/cloud/package_title?id=' + encodeURIComponent(titleId),
+  const handled = await googleDriveBackup('/api/cloud/package_title' + profileQuery({ id: titleId }, uid),
     titleId + '_all_enc.zip',
-    'all saves in ' + titleId);
-  if (handled) return;
+    'profile saves in ' + titleId, titleId);
+  if (handled && !hasPs5BackupTargets(await loadCloudConfigForAction())) return;
   cloudBusy = true;
-  const r = await fetch('/api/cloud/upload_title?id=' + encodeURIComponent(titleId) + '&mode=enc');
+  const r = await fetch('/api/cloud/upload_title' + profileQuery({ id: titleId, mode: 'enc' }, uid));
   const d = await r.json();
   if (d.error) throw new Error(d.error);
   log('Cloud backup uploading all saves in ' + titleId + '...');
@@ -4934,6 +4987,7 @@ async function bulkCloudBackupTitle(titleId) {
 
 async function bulkQueue(kind) {
   if (bsy || bulkRunning) return;
+  const uid = curUid;
   const titles = visibleBulkTitles().filter(t => bulkSel.has(t));
   if (!titles.length) {
     log('No titles selected for bulk queue', 'err');
@@ -4950,9 +5004,9 @@ async function bulkQueue(kind) {
     const titleId = titles[n];
     log('[' + (n + 1) + '/' + titles.length + '] ' + titleId);
     try {
-      if (kind === 'dec') await bulkExportTitle(titleId, true);
-      else if (kind === 'enc') await bulkExportTitle(titleId, false);
-      else if (kind === 'cloud') await bulkCloudBackupTitle(titleId);
+      if (kind === 'dec') await bulkExportTitle(titleId, true, uid);
+      else if (kind === 'enc') await bulkExportTitle(titleId, false, uid);
+      else if (kind === 'cloud') await bulkCloudBackupTitle(titleId, uid);
       ok++;
     } catch (e) {
       fail++;
