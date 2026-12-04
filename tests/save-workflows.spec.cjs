@@ -590,3 +590,90 @@ test('browse and title operations use the selected console profile', async ({ pa
     ['/api/delete_title', { id: title, uid: second }],
   ]);
 });
+
+test('all-profile browser backup downloads separate game and profile ZIPs', async ({ page }) => {
+  const first = '10000000', second = '10000001', third = '10000002';
+  const game = 'PPSA01234', ps4Game = 'CUSA01234';
+  let saves = [];
+  const exports = [];
+  const downloads = [];
+  await openApp(page, {
+    '/api/users': route => json(route, { users: [
+      { id: first, name: 'First' }, { id: second, name: 'Second' }, { id: third, name: 'Third' },
+    ] }),
+    '/api/saves': route => json(route, { saves }),
+    '/api/export_title': (route, url) => {
+      const { id, uid } = Object.fromEntries(url.searchParams);
+      exports.push([id, uid]);
+      return route.fulfill({
+        contentType: 'application/zip',
+        headers: {
+          'X-Garlic-Profile-Id': id === game && uid === second ? first : uid,
+          'Content-Disposition': 'attachment; filename="' + id + '_' + (uid === first ? 'First' : 'Second') + '.zip"',
+        },
+        body: storedZip([[id + '/SAME_SLOT', Buffer.from(uid)]]),
+      });
+    },
+  }, first);
+  await page.waitForFunction(() => document.getElementById('svs').textContent.includes('No PS5 saves'));
+  await page.exposeFunction('recordProfileDownload', name => downloads.push(name));
+  await page.evaluate(() => { dl = (_blob, name) => recordProfileDownload(name); });
+  saves = [
+    { title_id: game, uid: first, type: 'ps5', save_name: 'SAME_SLOT' },
+    { title_id: game, uid: first, type: 'ps5', save_name: 'SECOND_SLOT' },
+    { title_id: game, uid: second, type: 'ps5', save_name: 'SAME_SLOT' },
+    { title_id: ps4Game, uid: second, type: 'ps4', save_name: 'sdimg_SLOT' },
+    { title_id: 'PPSA00003', uid: third, usb: true, type: 'ps5' },
+    { title_id: 'PPSA00004', uid: '', type: 'ps5' },
+  ];
+
+  await page.locator('#bulkAllProfiles').click();
+  const dialog = page.getByRole('dialog', { name: 'Back Up All Profiles' });
+  await expect(dialog).toContainText('All PS4 and PS5 console saves');
+  await dialog.getByRole('button', { name: 'Download ZIPs' }).click();
+  await expect(page.locator('#log')).toContainText('Backup finished: 2 succeeded, 1 failed');
+  expect(exports).toEqual([[game, first], [game, second], [ps4Game, second]]);
+  expect(downloads).toEqual([game + '_First.zip', ps4Game + '_Second.zip']);
+  await expect(page.locator('#log')).toContainText('Second / ' + game + ' — Garlic did not confirm');
+  await expect(page.locator('#curuser')).toHaveText('First');
+});
+
+test('a game can be backed up to cloud for both profiles without switching profiles', async ({ page }) => {
+  const first = '10000000', second = '10000001';
+  const game = 'PPSA01234', otherGame = 'PPSA05678';
+  const uploads = [];
+  let running = false, reportRunning = false;
+  const saves = [
+    { title_id: game, uid: first, type: 'ps5', save_name: 'SAME_SLOT' },
+    { title_id: game, uid: second, type: 'ps5', save_name: 'SAME_SLOT' },
+    { title_id: otherGame, uid: second, type: 'ps5', save_name: 'OTHER_SLOT' },
+  ];
+  await openApp(page, {
+    '/api/users': route => json(route, { users: [{ id: first, name: 'First' }, { id: second, name: 'Second' }] }),
+    '/api/saves': route => json(route, { saves }),
+    '/api/cloud/status': route => {
+      if (running && reportRunning) {
+        reportRunning = false;
+        return json(route, { running: true });
+      }
+      running = false;
+      return json(route, { profile_scoped_manual_backups: true, last_ok: true });
+    },
+    '/api/settings/cloud': route => json(route, { config: { provider: 'ftp' } }),
+    '/api/cloud/upload_title': (route, url) => {
+      expect(running).toBe(false);
+      running = reportRunning = true;
+      uploads.push(Object.fromEntries(url.searchParams));
+      return json(route, { ok: true });
+    },
+  }, first);
+
+  await page.locator('#svs .title-dots').click();
+  await page.locator('#ctxmenu').getByText('Back Up All Profiles', { exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Back Up All Profiles' });
+  await expect(dialog).toContainText('This game’s console saves');
+  await dialog.getByRole('button', { name: 'Cloud' }).click();
+  await expect(page.locator('#log')).toContainText('Backup finished: 2 succeeded, 0 failed', { timeout: 10000 });
+  expect(uploads).toEqual([{ id: game, uid: first, mode: 'enc' }, { id: game, uid: second, mode: 'enc' }]);
+  await expect(page.locator('#curuser')).toHaveText('First');
+});

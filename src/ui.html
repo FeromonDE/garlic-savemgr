@@ -322,6 +322,10 @@
     .modal .mbtn-r:hover { filter: brightness(1.2) }
     .modal .mbtn-s { background: var(--bd); color: var(--tx) }
     .modal .mbtn-s:hover { background: var(--dm) }
+    #profileBackupDialog { margin: auto }
+    #profileBackupDialog::backdrop { background: rgba(0,0,0,.7) }
+    #profileBackupDialog p { word-break: normal }
+    #profileBackupDialog .btns { flex-wrap: wrap }
 
     .sfo-panel { flex: 1; min-height: 0; overflow: auto; padding: 20px }
     .sfo-summary { display: flex; flex-wrap: wrap; gap: 18px 28px; padding: 20px; margin-bottom: 20px; background: var(--s1); border: 1px solid var(--bd); border-radius: 12px }
@@ -603,6 +607,7 @@
       <button class="bulk-btn" data-i18n="bulk.encrypted" onclick="bulkQueue('enc')" id="bulkEnc" disabled>Encrypted</button>
       <button class="bulk-btn grn" data-i18n="bulk.cloud" onclick="bulkQueue('cloud')" id="bulkCloud" disabled>Cloud</button>
       <span style="flex:1"></span>
+      <button class="bulk-btn" data-i18n="bulk.all_profiles" onclick="openProfileBackupDialog()" id="bulkAllProfiles">Back Up All Profiles</button>
       <button class="bulk-btn" style="background:rgba(255,160,0,.25);color:#fa0" onclick="showDumpAllUsbModal()" id="bulkDumpAll">Dump All USB</button>
     </div>
     <div class="drawer-toggle" onclick="toggleDrawer()" id="dtog"></div>
@@ -617,6 +622,16 @@
     <div class="ct" id="ct"></div>
   </div>
 </div>
+
+<dialog class="modal" id="profileBackupDialog" aria-labelledby="profileBackupTitle">
+  <h3 id="profileBackupTitle" data-i18n="bulk.all_profiles">Back Up All Profiles</h3>
+  <p id="profileBackupScope"></p>
+  <form method="dialog" class="btns">
+    <button class="mbtn-s" value="cancel" data-i18n="common.cancel">Cancel</button>
+    <button class="mbtn-s" value="enc" data-i18n="bulk.download_zips">Download ZIPs</button>
+    <button class="mbtn-s" value="cloud" data-i18n="bulk.cloud">Cloud</button>
+  </form>
+</dialog>
 
 <!-- ── Log panel ───────────────────────────────────── -->
 <div class="logw">
@@ -1047,7 +1062,7 @@ document.addEventListener('click', e => {
 
 /* ── Tab switching ─────────────────────────────────── */
 function switchTab(t) {
-  if (onlineImporting || activeSaveTransfer) return;
+  if (onlineImporting || activeSaveTransfer || bulkRunning) return;
   if (encryptResignDialog) closeEncryptResignDialog();
   tab = t;
   document.querySelectorAll('nav .tab, .mob-menu .tab').forEach(b => {
@@ -1085,7 +1100,7 @@ let usbDrawerOpen = false;
 let platform = 'ps5';
 
 function setPlatform(p) {
-  if (activeSaveTransfer) return;
+  if (activeSaveTransfer || bulkRunning) return;
   platform = p;
   $('ptab5').className = 'ptab' + (p === 'ps5' ? ' active' : '');
   $('ptab4').className = 'ptab' + (p === 'ps4' ? ' active' : '');
@@ -1142,6 +1157,7 @@ function updateBulkBar() {
   });
   const da = $('bulkDumpAll');
   if (da) da.disabled = bsy || bulkRunning || vis.length === 0;
+  $('bulkAllProfiles').disabled = bsy || bulkRunning;
 }
 
 function renderGroup(g, h) {
@@ -1187,6 +1203,7 @@ function renderL() {
   const filtered = S.map((s, i) => ({s, i})).filter(x => x.s.type === ptype && saveVisibleForProfile(x.s, curUid));
   if (!filtered.length) {
     $('svs').innerHTML = '<div class="empty">' + esc(t('saves.none', 'No {platform} saves found', {platform: ptype.toUpperCase()})) + '</div>';
+    updateBulkBar();
     return;
   }
   /* Group saves by title_id, split system vs USB */
@@ -3477,6 +3494,7 @@ function showTitleMenu(e, titleId, isUsb) {
     items += '<div onclick="showExportModal(\'' + tid + '\',false)">' + t('toolbar.export_all', 'Export All Saves') + '</div>';
     items += '<div onclick="showExportModal(\'' + tid + '\',true)">' + t('toolbar.export_decrypted', 'Export All Decrypted') + '</div>';
     items += '<div onclick="cloudBackupTitle(\'' + tid + '\')">' + t('toolbar.cloud_all', 'Cloud Backup All') + '</div>';
+    items += '<div onclick="openProfileBackupDialog(\'' + tid + '\')">' + t('bulk.all_profiles', 'Back Up All Profiles') + '</div>';
   }
   if (!isUsb || S.some(s => s.usb && s.uid === curUid && s.title_id === titleId)) {
     items += '<div class="ctx-del" onclick="deleteTitle(\'' + tid + '\',' + isUsb + ')">'
@@ -4687,8 +4705,8 @@ async function fetchProfileArchive(url, uid) {
   return r;
 }
 
-async function googleDriveBackup(packageUrl, fallbackName, label, titleId, uid = curUid) {
-  const cfg = await loadCloudConfigForAction();
+async function googleDriveBackup(packageUrl, fallbackName, label, titleId, uid = curUid, cfg) {
+  cfg ??= await loadCloudConfigForAction();
   const gd = cfg.google_drive || {};
   const targets = cfg.backup_targets || {};
   const driveTarget = targets.google_drive?.enabled ?? (cfg.provider === 'google_drive');
@@ -4801,9 +4819,10 @@ async function drainDriveQueue(manual) {
 
 async function cloudBackupSave(idx) {
   closeCtxMenu();
-  if (cloudBusy || bsy || bulkRunning || idx < 0 || !S[idx] || S[idx].usb) return;
+  if (backupQueueBusy() || idx < 0 || !S[idx] || S[idx].usb) return;
   const s = S[idx];
   const uid = curUid;
+  cloudBusy = true;
   try {
     if (mt) {
       bsy = true; renderTB();
@@ -4814,24 +4833,25 @@ async function cloudBackupSave(idx) {
     const cfg = await loadCloudConfigForAction();
     const handled = await googleDriveBackup('/api/cloud/package' + profileQuery({ idx }, uid),
       s.title_id + '_' + s.save_name + '_enc.zip',
-      s.title_id + '/' + s.save_name, s.title_id, uid);
+      s.title_id + '/' + s.save_name, s.title_id, uid, cfg);
     if (handled && !hasPs5BackupTargets(cfg)) return;
-    cloudBusy = true;
     log('Starting cloud backup for ' + s.title_id + '/' + s.save_name + '...');
     await startProfileCloudUpload('/api/cloud/upload', { idx }, uid);
     log('Cloud backup running in background...');
     startCloudPoll();
   } catch (e) {
-    cloudBusy = false;
     log('Cloud backup failed: ' + e.message, 'err');
     bsy = false; renderTB(); renderCt();
+  } finally {
+    if (!cloudAwaiting) cloudBusy = false;
   }
 }
 
 async function cloudBackupTitle(titleId) {
   closeCtxMenu();
-  if (cloudBusy || bsy) return;
+  if (backupQueueBusy()) return;
   const uid = curUid;
+  cloudBusy = true;
   try {
     if (mt) {
       bsy = true; renderTB();
@@ -4842,17 +4862,17 @@ async function cloudBackupTitle(titleId) {
     const cfg = await loadCloudConfigForAction();
     const handled = await googleDriveBackup('/api/cloud/package_title' + profileQuery({ id: titleId }, uid),
       titleId + '_all_enc.zip',
-      'profile saves in ' + titleId, titleId, uid);
+      'profile saves in ' + titleId, titleId, uid, cfg);
     if (handled && !hasPs5BackupTargets(cfg)) return;
-    cloudBusy = true;
     log('Starting cloud backup for all saves in ' + titleId + '...');
     await startProfileCloudUpload('/api/cloud/upload_title', { id: titleId }, uid);
     log('Cloud backup running in background...');
     startCloudPoll();
   } catch (e) {
-    cloudBusy = false;
     log('Cloud backup failed: ' + e.message, 'err');
     bsy = false; renderTB(); renderCt();
+  } finally {
+    if (!cloudAwaiting) cloudBusy = false;
   }
 }
 
@@ -4959,82 +4979,121 @@ async function bulkExportTitle(titleId, decrypted, uid = curUid) {
   log('Downloaded ' + titleId + ' (' + fmtB(b.size) + ')', 'ok');
 }
 
-function waitCloudUploadDone() {
-  return new Promise((resolve, reject) => {
-    const started = Date.now();
-    const iv = setInterval(async () => {
-      try {
-        const r = await fetch('/api/cloud/status');
-        const d = await r.json();
-        if (d.running) {
-          if (Date.now() - started > 600000) {
-            clearInterval(iv);
-            reject(new Error('Cloud upload timed out after 10 minutes'));
-          }
-          return;
-        }
-        clearInterval(iv);
-        if (d.last_ok) resolve(d);
-        else reject(new Error(d.last_error || d.config_error || 'Cloud upload failed'));
-      } catch (e) {
-        clearInterval(iv);
-        reject(e);
-      }
-    }, 2000);
-  });
+async function waitCloudUploadDone() {
+  const deadline = Date.now() + 600000;
+  while (Date.now() < deadline) {
+    const r = await fetch('/api/cloud/status', { cache: 'no-store' });
+    const d = await r.json();
+    if (!r.ok || (!d.running && !d.last_ok)) {
+      throw new Error(d.last_error || d.config_error || 'Cloud upload failed');
+    }
+    if (!d.running) return d;
+    await new Promise(resolve => setTimeout(resolve, 2000));
+  }
+  throw new Error('Cloud upload timed out after 10 minutes');
 }
 
-async function bulkCloudBackupTitle(titleId, uid = curUid) {
+async function bulkCloudBackupTitle(titleId, uid = curUid, cfg) {
   await unmountIfNeeded();
+  cfg ??= await loadCloudConfigForAction();
   const handled = await googleDriveBackup('/api/cloud/package_title' + profileQuery({ id: titleId }, uid),
     titleId + '_all_enc.zip',
-    'profile saves in ' + titleId, titleId, uid);
-  if (handled && !hasPs5BackupTargets(await loadCloudConfigForAction())) return;
+    'profile saves in ' + titleId, titleId, uid, cfg);
+  if (handled && !hasPs5BackupTargets(cfg)) return;
   cloudBusy = true;
-  await startProfileCloudUpload('/api/cloud/upload_title', { id: titleId }, uid);
-  log('Cloud backup uploading all saves in ' + titleId + '...');
-  await waitCloudUploadDone();
-  cloudBusy = false;
+  try {
+    await startProfileCloudUpload('/api/cloud/upload_title', { id: titleId }, uid);
+    log('Cloud backup uploading all saves in ' + titleId + '...');
+    await waitCloudUploadDone();
+  } finally {
+    cloudBusy = false;
+  }
   log('Cloud backup done: ' + titleId, 'ok');
 }
 
-async function bulkQueue(kind) {
-  if (bsy || bulkRunning) return;
+function backupQueueBusy() {
+  return bsy || bulkRunning || cloudBusy || activeSaveTransfer || onlineImporting;
+}
+
+function openProfileBackupDialog(titleId) {
+  closeCtxMenu();
+  const dialog = $('profileBackupDialog');
+  if (backupQueueBusy() || dialog.open) return;
+  const description = titleId
+    ? t('bulk.profile_title_scope', 'This game’s console saves. One encrypted ZIP per local profile.')
+    : t('bulk.profile_library_scope', 'All PS4 and PS5 console saves. One encrypted ZIP per game and local profile.');
+  $('profileBackupScope').textContent = description;
+  dialog.returnValue = 'cancel';
+  dialog.onclose = () => {
+    if (dialog.returnValue !== 'cancel') void runBackupQueue(dialog.returnValue, { titleId });
+  };
+  dialog.showModal();
+}
+
+async function allProfileBackupJobs(titleId) {
+  const response = await fetch('/api/saves', { cache: 'no-store' });
+  const data = await response.json();
+  if (!response.ok || !Array.isArray(data.saves)) {
+    throw new Error(data.error || t('bulk.save_list_failed', 'Could not load console saves'));
+  }
+  const jobs = new Map();
+  for (const save of data.saves) {
+    if (save.usb || !save.title_id || !/^[0-9a-f]{1,8}$/i.test(save.uid || '') ||
+        (titleId && save.title_id !== titleId)) continue;
+    jobs.set(save.uid + ':' + save.title_id, { uid: save.uid, title: save.title_id });
+  }
+  return [...jobs.values()];
+}
+
+function bulkQueue(kind) {
   const uid = curUid;
-  const titles = visibleBulkTitles().filter(t => bulkSel.has(t));
-  if (!titles.length) {
+  const jobs = visibleBulkTitles().filter(title => bulkSel.has(title)).map(title => ({ title, uid }));
+  if (!jobs.length) {
     log('No titles selected for bulk queue', 'err');
     return;
   }
-  const labels = { dec: 'export all decrypted', enc: 'export all saves', cloud: 'cloud backup all' };
+  return runBackupQueue(kind, { jobs });
+}
+
+async function runBackupQueue(kind, { jobs, titleId }) {
+  if (backupQueueBusy()) return;
   bulkRunning = true;
   bsy = true;
   updateBulkBar();
   renderTB();
-  log('Bulk queue: ' + titles.length + ' title(s) — ' + (labels[kind] || kind));
-  let ok = 0, fail = 0;
-  for (let n = 0; n < titles.length; n++) {
-    const titleId = titles[n];
-    log('[' + (n + 1) + '/' + titles.length + '] ' + titleId);
-    try {
-      if (kind === 'dec') await bulkExportTitle(titleId, true, uid);
-      else if (kind === 'enc') await bulkExportTitle(titleId, false, uid);
-      else if (kind === 'cloud') await bulkCloudBackupTitle(titleId, uid);
-      ok++;
-    } catch (e) {
-      fail++;
-      log('Bulk item failed: ' + e.message, 'err');
-      cloudBusy = false;
+  try {
+    jobs ??= await allProfileBackupJobs(titleId);
+    if (!jobs.length) {
+      log(t('bulk.no_console_saves', 'No console saves to back up'), 'err');
+      return;
     }
+    const cfg = kind === 'cloud' ? await loadCloudConfigForAction() : undefined;
+    let ok = 0;
+    for (const [index, { title, uid }] of jobs.entries()) {
+      const nickname = users.find(user => user.id === uid)?.name || uid;
+      const label = nickname + ' / ' + title;
+      log('[' + (index + 1) + '/' + jobs.length + '] ' + label);
+      try {
+        if (kind === 'cloud') await bulkCloudBackupTitle(title, uid, cfg);
+        else await bulkExportTitle(title, kind === 'dec', uid);
+        ok++;
+      } catch (e) {
+        log(label + ' — ' + e.message, 'err');
+      }
+    }
+    const failed = jobs.length - ok;
+    log(t('bulk.backup_finished', 'Backup finished: {ok} succeeded, {failed} failed', { ok, failed }),
+      failed ? 'err' : 'ok');
+  } catch (e) {
+    log(t('status.failed', 'Failed: {error}', { error: e.message }), 'err');
+  } finally {
+    bulkRunning = false;
+    bsy = false;
+    if (!mt) si = -1;
+    renderL();
+    renderTB();
+    renderCt();
   }
-  bulkRunning = false;
-  bsy = false;
-  si = -1;
-  updateBulkBar();
-  renderL();
-  renderTB();
-  renderCt();
-  log('Bulk queue finished: ' + ok + ' ok' + (fail ? ', ' + fail + ' failed' : ''), fail ? 'err' : 'ok');
 }
 
 /* ── Download helper ───────────────────────────────── */
