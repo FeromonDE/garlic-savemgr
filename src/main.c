@@ -91,6 +91,7 @@
  #define INSTANCE_HANDOVER_WAIT_MS (120u * 1000u)
  #define MOUNT_BASE      "/data/save_mnt"
  #define BUF_SIZE        (512 * 1024)
+ #define WEB_STREAM_UPLOAD_LIMIT (UINT64_C(11) * 1024 * 1024 * 1024)
  #define MAX_REQ         8192
  #define MAX_PATH_LEN    1024
  #define CLOUD_CONFIG_PATH "/data/garlic/cloud.json"
@@ -7071,7 +7072,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          size_t clen = 0;
          char *cl = strcasestr(req, "Content-Length:");
          if (cl) clen = strtoul(cl + 15, NULL, 10);
-         if (clen == 0 || clen > (size_t)2 * 1024 * 1024 * 1024) {
+         if (clen == 0 || clen > WEB_STREAM_UPLOAD_LIMIT) {
              http_json(sock, "{\"error\":\"Invalid size\"}"); return;
          }
          char *body_start = strstr(req, "\r\n\r\n");
@@ -7150,7 +7151,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          size_t clen = 0;
          char *cl = strcasestr(req, "Content-Length:");
          if (cl) clen = strtoul(cl + 15, NULL, 10);
-         if (clen == 0 || clen > (size_t)2 * 1024 * 1024 * 1024) {
+         if (clen == 0 || clen > WEB_STREAM_UPLOAD_LIMIT) {
              http_json(sock, "{\"error\":\"Invalid size\"}"); return;
          }
          char *body_start = strstr(req, "\r\n\r\n");
@@ -7164,18 +7165,8 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          int fd = open(tmp, O_CREAT | O_WRONLY | O_TRUNC, 0755);
          if (fd < 0) { http_json(sock, "{\"error\":\"Cannot create temp file\"}"); return; }
          if (body_in_buf > clen) body_in_buf = clen;
-         write(fd, body_start, body_in_buf);
-         size_t received = body_in_buf;
-         while (received < clen) {
-             char *buf = iobuf;
-             size_t want = BUF_SIZE < (clen - received) ? BUF_SIZE : (clen - received);
-             ssize_t r = recv_all(sock, buf, want);
-             if (r <= 0) break;
-             write(fd, buf, r);
-             received += r;
-         }
-         close(fd);
-         printf("[GarlicMgr] import_encrypted: received %zu bytes (ps4=%d)\n", received, is_ps4_imp);
+         if (receive_web_image(sock, fd, tmp, body_start, body_in_buf, clen, iobuf) < 0) return;
+         printf("[GarlicMgr] import_encrypted: received %zu bytes (ps4=%d)\n", clen, is_ps4_imp);
 
          /* For PS4, rename uploaded key to match */
          if (is_ps4_imp)
@@ -7697,7 +7688,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          size_t clen = 0;
          char *cl = strcasestr(req, "Content-Length:");
          if (cl) clen = strtoul(cl + 15, NULL, 10);
-         if (clen > (size_t)2 * 1024 * 1024 * 1024) {
+         if (clen > WEB_STREAM_UPLOAD_LIMIT) {
              http_json(sock, "{\"error\":\"File too large\"}"); return;
          }
 
@@ -8261,7 +8252,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          size_t clen = 0;
          char *cl = strcasestr(req, "Content-Length:");
          if (cl) clen = strtoul(cl + 15, NULL, 10);
-         if (clen == 0 || clen > (size_t)2 * 1024 * 1024 * 1024) {
+         if (clen == 0 || clen > WEB_STREAM_UPLOAD_LIMIT) {
              http_json(sock, "{\"error\":\"Invalid size\"}"); return;
          }
          char *body_start = strstr(req, "\r\n\r\n");
@@ -8276,18 +8267,8 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          int fd = open(tmp, O_CREAT | O_WRONLY | O_TRUNC, 0755);
          if (fd < 0) { http_json(sock, "{\"error\":\"Cannot create temp file\"}"); return; }
          if (body_in_buf > clen) body_in_buf = clen;
-         write(fd, body_start, body_in_buf);
-         size_t received = body_in_buf;
-         while (received < clen) {
-             char *buf = iobuf;
-             size_t want = BUF_SIZE < (clen - received) ? BUF_SIZE : (clen - received);
-             ssize_t r = recv_all(sock, buf, want);
-             if (r <= 0) break;
-             write(fd, buf, r);
-             received += r;
-         }
-         close(fd);
-         printf("[GarlicMgr] resign: received %zu bytes (ps4=%d)\n", received, is_ps4);
+         if (receive_web_image(sock, fd, tmp, body_start, body_in_buf, clen, iobuf) < 0) return;
+         printf("[GarlicMgr] resign: received %zu bytes (ps4=%d)\n", clen, is_ps4);
 
          /* For PS4: rename uploaded .bin key to match image name */
          if (is_ps4) {
