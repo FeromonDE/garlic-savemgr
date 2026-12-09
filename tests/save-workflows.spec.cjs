@@ -102,22 +102,22 @@ function json(route, body) {
   return route.fulfill({ contentType: 'application/json', body: JSON.stringify(body) });
 }
 
-async function openApp(page, handlers = {}) {
+async function openApp(page, handlers = {}, uid = '18c60ea3') {
   await page.route('http://savemgr.local/**', async route => {
     const url = new URL(route.request().url());
     if (url.pathname === '/' || url.pathname === '/index.html')
       return route.fulfill({ contentType: 'text/html', body: ui });
+    const handler = handlers[url.pathname];
+    if (handler) return handler(route, url);
     if (url.pathname === '/api/users')
       return json(route, { users: [{ id: '18c60ea3', name: 'test-user' }] });
     if (url.pathname === '/api/saves') return json(route, { saves: [] });
     if (url.pathname === '/api/transfer_begin')
       return json(route, { ok: true, id: '0123456789abcdef' });
-    const handler = handlers[url.pathname];
-    if (handler) return handler(route, url);
     return json(route, { ok: true });
   });
   await page.goto('/');
-  await page.waitForFunction(() => typeof encDrop === 'function' && curUid === '18c60ea3');
+  await page.waitForFunction(uid => typeof encDrop === 'function' && curUid === uid, uid);
 }
 
 async function openEncrypt(page) {
@@ -133,6 +133,7 @@ test('decrypted ZIP download reports a JSON error and can be retried', async ({ 
       ? json(route, { error: message })
       : route.fulfill({
         contentType: 'application/zip',
+        headers: { 'X-Garlic-Profile-Id': '18c60ea3' },
         body: storedZip([['game.details', 'mapName=gizeh']]),
       }),
   });
@@ -391,4 +392,403 @@ test('decrypted folder import passes SFO geometry into PFS creation', async ({ p
   expect(geometry.original_image_size_bytes).toBe(21626880);
   expect(uploads).toEqual(['sce_sys/param.sfo', 'sce_sys/keystone', 'ue4savegame.dpx.sav']);
   await expect(page.locator('#log')).toContainText('Import complete: PPSA25642/AchievementsSaveData (new)');
+});
+
+test('Drive backups use separate profile folders and reuse them', async ({ page }) => {
+  const title = 'PPSA01234';
+  const first = `20261204-143025_${title}_Игрок.One_auto_enc`;
+  const second = `20261204-143025_${title}_Player_Two_auto_enc`;
+  const repeat = `20261204-144125_${title}_Игрок.One_auto_enc`;
+  const legacy = `20261204-142000_${title}_all_enc`;
+  const filenames = [first, second, repeat, legacy];
+  const profiles = ['Игрок.One', 'Player_Two', 'Игрок.One', ''];
+  const queueIds = ['10000000', '10000001', '10000000'];
+  const ids = filenames.map((filename, i) => profiles[i]
+    ? filename.replace(profiles[i], queueIds[i]) + '@' + Buffer.from(profiles[i]).toString('hex')
+    : filename);
+  const manualName = `${title}_Игрок.One_all_enc.zip`;
+  let manualProfile = '';
+  const acknowledged = [];
+  const folders = [];
+  const uploads = [];
+  const cors = {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type, Content-Range, X-Upload-Content-Type, X-Upload-Content-Length',
+    'Access-Control-Expose-Headers': 'Location',
+  };
+
+  await page.route('https://www.googleapis.com/**', async route => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const reply = (value, headers = {}) => route.fulfill({
+      contentType: 'application/json', headers: { ...cors, ...headers }, json: value,
+    });
+    if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
+    if (url.pathname === '/drive/v3/files' && req.method() === 'GET') {
+      const query = url.searchParams.get('q');
+      const [, parent, name] = /^'([^']+)' in parents and name = '([^']+)'/.exec(query);
+      return reply({ files: folders.filter(f => f.parents[0] === parent && f.name === name) });
+    }
+    if (url.pathname === '/drive/v3/files') {
+      const folder = { ...req.postDataJSON(), id: 'folder-' + (folders.length + 1) };
+      folders.push(folder);
+      return reply({ id: folder.id });
+    }
+    if (url.pathname === '/upload/drive/v3/files') {
+      uploads.push(req.postDataJSON());
+      return reply({}, { Location: 'https://www.googleapis.com/upload-session' });
+    }
+    return reply({ id: 'uploaded' });
+  });
+
+  await openApp(page, {
+    '/api/settings/cloud': route => json(route, { config: {
+      provider: 'ftp',
+      backup_targets: { google_drive: { enabled: true } },
+      google_drive: { mode: 'browser', folder_id: 'configured-folder' },
+    } }),
+    '/api/cloud/package_title': route => route.fulfill({
+      contentType: 'application/zip',
+      headers: manualProfile ? {
+        'X-Garlic-Profile': encodeURIComponent(profiles[0]),
+        'X-Garlic-Profile-Id': manualProfile,
+        'Content-Disposition': `attachment; filename="manual.zip"; filename*=UTF-8''${encodeURIComponent(manualName)}`,
+      } : {},
+      body: storedZip([['PPSA01234/sdimg_SAVE', Buffer.from([2, 0])]]),
+    }),
+    '/api/cloud/queue': route => json(route, { queue: ids.map((id, i) => ({
+      id, filename: filenames[i], profile_folder: profiles[i], title_id: profiles[i] ? title : '',
+    })) }),
+    '/api/cloud/queue_download': route => route.fulfill({
+      contentType: 'application/zip',
+      body: storedZip([['PPSA01234/sdimg_SAVE', Buffer.from([2, 0])]]),
+    }),
+    '/api/cloud/queue_done': (route, url) => {
+      acknowledged.push(url.searchParams.get('id'));
+      return json(route, { ok: true });
+    },
+  });
+  await page.evaluate(async title => {
+    driveAccessToken = async () => 'test-token';
+    await drainDriveQueue(true);
+  }, title);
+  const manualBackup = () => page.evaluate(title => googleDriveBackup(
+    '/api/cloud/package_title' + profileQuery({ id: title }), 'manual.zip', 'profile saves', title), title);
+  await expect(manualBackup()).rejects.toThrow('did not confirm the selected profile');
+  manualProfile = '10000001';
+  await expect(manualBackup()).rejects.toThrow('did not confirm the selected profile');
+  manualProfile = '18c60ea3';
+  await manualBackup();
+
+
+  expect(folders.map(f => [f.name, f.parents[0]])).toEqual([
+    [title, 'configured-folder'],
+    ['Игрок.One', 'folder-1'],
+    ['Player_Two', 'folder-1'],
+  ]);
+  expect(uploads.map(f => [f.name, f.parents[0]])).toEqual([
+    [first + '.zip', 'folder-2'],
+    [second + '.zip', 'folder-3'],
+    [repeat + '.zip', 'folder-2'],
+    [legacy + '.zip', 'configured-folder'],
+    [manualName, 'folder-2'],
+  ]);
+  expect(acknowledged).toEqual(ids);
+});
+
+test('browse and title operations use the selected console profile', async ({ page }) => {
+  const title = 'PPSA01234';
+  const first = '10000000', second = '10000001';
+  const saves = [
+    { uid: first, save_name: 'FIRST_SYSTEM' },
+    { uid: second, save_name: 'SECOND_SYSTEM' },
+    { uid: first, save_name: 'FIRST_USB', usb: true },
+    { uid: second, save_name: 'SECOND_USB', usb: true },
+    { uid: '', save_name: 'LEGACY_USB', usb: true },
+  ].map(s => ({ title_id: title, type: 'ps5', title_name: 'Shared game', ...s }));
+  const requests = [];
+  let archiveProfile = second;
+  let scopedServer = false;
+  const record = (url) => requests.push([url.pathname, Object.fromEntries(url.searchParams)]);
+  const success = (route, url) => {
+    record(url);
+    return json(route, { ok: true, copied: 1, deleted: 1, last_ok: true, profile_scoped_manual_backups: scopedServer, path: '/usb' });
+  };
+  const archive = (route, url) => {
+    record(url);
+    return route.fulfill({
+      contentType: 'application/zip',
+      headers: { 'X-Garlic-Profile-Id': archiveProfile },
+      body: storedZip([[title + '/sdimg_SAVE', Buffer.from([2, 0])]]),
+    });
+  };
+  await openApp(page, {
+    '/api/users': route => json(route, { users: [
+      { id: first, name: 'First' },
+      { id: second, name: 'Second' },
+    ] }),
+    '/api/saves': route => json(route, { saves }),
+    '/api/unmount': success,
+    '/api/export_title': archive,
+    '/api/export_title_dec': archive,
+    '/api/dump_title_usb': success,
+    '/api/dump_title_dec_usb': success,
+    '/api/delete_title': success,
+    '/api/import_usb_save': success,
+    '/api/cloud/upload_title': success,
+    '/api/cloud/status': success,
+    '/api/settings/cloud': route => json(route, { config: { provider: 'ftp' } }),
+  }, first);
+  await expect(page.locator('#svs')).toContainText('FIRST_SYSTEM');
+  await expect(page.locator('#svs')).not.toContainText('SECOND_SYSTEM');
+
+  await page.evaluate(async ({ second }) => {
+    mt = true;
+    await selectUser(second);
+  }, { second });
+  await expect(page.locator('#svs')).toContainText('SECOND_SYSTEM');
+  await expect(page.locator('#svs')).not.toContainText('FIRST_SYSTEM');
+  const visibleUsb = await page.evaluate(() => S.filter(s => s.usb && saveVisibleForProfile(s, curUid))
+    .map(s => s.save_name));
+  expect(visibleUsb).toEqual(['SECOND_USB', 'LEGACY_USB']);
+
+  archiveProfile = first;
+  for (const decrypted of [false, true]) {
+    await expect(page.evaluate(({ title, decrypted }) => bulkExportTitle(title, decrypted), { title, decrypted }))
+      .rejects.toThrow('did not confirm the selected profile');
+  }
+  await expect(page.evaluate(({ title }) => startProfileCloudUpload('/api/cloud/upload_title', { id: title }, curUid), { title }))
+    .rejects.toThrow('cannot confirm profile-scoped cloud backups');
+  expect(requests.some(([route]) => route === '/api/cloud/upload_title')).toBe(false);
+  requests.splice(1);
+  scopedServer = true;
+  archiveProfile = second;
+
+  await page.evaluate(async ({ title }) => {
+    showConfirmModal = async () => true;
+    await bulkExportTitle(title, false);
+    await bulkExportTitle(title, true);
+    await dumpTitleUsb(title, 0, false);
+    await dumpTitleUsb(title, 0, true);
+    await bulkCloudBackupTitle(title);
+    await importAllUsb(title);
+    await deleteTitle(title, true);
+    await deleteTitle(title);
+  }, { title });
+
+  expect(requests[0]).toEqual(['/api/unmount', {}]);
+  expect(requests.filter(([route]) => route !== '/api/cloud/status').slice(1)).toEqual([
+    ['/api/export_title', { id: title, uid: second }],
+    ['/api/export_title_dec', { id: title, uid: second }],
+    ['/api/dump_title_usb', { id: title, uid: second, usb: '0' }],
+    ['/api/dump_title_dec_usb', { id: title, uid: second, usb: '0' }],
+    ['/api/cloud/upload_title', { id: title, uid: second, mode: 'enc' }],
+    ['/api/import_usb_save', { idx: '3', uid: second }],
+    ['/api/import_usb_save', { idx: '4', uid: second }],
+    ['/api/delete_title', { id: title, uid: second, source: 'usb' }],
+    ['/api/delete_title', { id: title, uid: second }],
+  ]);
+});
+
+test('all-profile browser backup downloads separate game and profile ZIPs', async ({ page }) => {
+  const first = '10000000', second = '10000001', third = '10000002';
+  const game = 'PPSA01234', ps4Game = 'CUSA01234';
+  let saves = [];
+  const exports = [];
+  const downloads = [];
+  await openApp(page, {
+    '/api/users': route => json(route, { users: [
+      { id: first, name: 'First' }, { id: second, name: 'Second' }, { id: third, name: 'Third' },
+    ] }),
+    '/api/saves': route => json(route, { saves }),
+    '/api/export_title': (route, url) => {
+      const { id, uid } = Object.fromEntries(url.searchParams);
+      exports.push([id, uid]);
+      return route.fulfill({
+        contentType: 'application/zip',
+        headers: {
+          'X-Garlic-Profile-Id': id === game && uid === second ? first : uid,
+          'Content-Disposition': 'attachment; filename="' + id + '_' + (uid === first ? 'First' : 'Second') + '.zip"',
+        },
+        body: storedZip([[id + '/SAME_SLOT', Buffer.from(uid)]]),
+      });
+    },
+  }, first);
+  await page.waitForFunction(() => document.getElementById('svs').textContent.includes('No PS5 saves'));
+  await page.exposeFunction('recordProfileDownload', name => downloads.push(name));
+  await page.evaluate(() => { dl = (_blob, name) => recordProfileDownload(name); });
+  saves = [
+    { title_id: game, uid: first, type: 'ps5', save_name: 'SAME_SLOT' },
+    { title_id: game, uid: first, type: 'ps5', save_name: 'SECOND_SLOT' },
+    { title_id: game, uid: second, type: 'ps5', save_name: 'SAME_SLOT' },
+    { title_id: ps4Game, uid: second, type: 'ps4', save_name: 'sdimg_SLOT' },
+    { title_id: 'PPSA00003', uid: third, usb: true, type: 'ps5' },
+    { title_id: 'PPSA00004', uid: '', type: 'ps5' },
+  ];
+
+  await page.locator('#bulkAllProfiles').click();
+  const dialog = page.getByRole('dialog', { name: 'Back Up All Profiles' });
+  await expect(dialog).toContainText('All PS4 and PS5 console saves');
+  await dialog.getByRole('button', { name: 'Download ZIPs' }).click();
+  await expect(page.locator('#log')).toContainText('Backup finished: 2 succeeded, 1 failed');
+  expect(exports).toEqual([[game, first], [game, second], [ps4Game, second]]);
+  expect(downloads).toEqual([game + '_First.zip', ps4Game + '_Second.zip']);
+  await expect(page.locator('#log')).toContainText('Second / ' + game + ' — Garlic did not confirm');
+  await expect(page.locator('#curuser')).toHaveText('First');
+});
+
+test('all-profile Cloud backs up either the chosen game or the entire console without a browser profile', async ({ page }) => {
+  const first = '10000000', second = '10000001';
+  const game = 'PPSA01234', otherGame = 'PPSA05678';
+  const uploads = [];
+  let running = false, reportRunning = false;
+  const saves = [{ title_id: game, uid: first, type: 'ps5', save_name: 'SAME_SLOT' }];
+  const payloadSaves = [...saves,
+    { title_id: game, uid: second },
+    { title_id: otherGame, uid: second },
+  ];
+  const archived = [];
+  await openApp(page, {
+    '/api/users': route => json(route, { users: [{ id: first, name: 'First' }, { id: second, name: 'Second' }] }),
+    '/api/saves': route => json(route, { saves }),
+    '/api/cloud/status': route => {
+      if (running && reportRunning) {
+        reportRunning = false;
+        return json(route, { running: true });
+      }
+      running = false;
+      return json(route, {
+        profile_scoped_manual_backups: true, all_profile_title_backups: true, last_ok: true,
+        last_remote: archived.length + '/' + archived.length + ' archives saved',
+      });
+    },
+    '/api/settings/cloud': route => json(route, { config: { provider: 'ftp' } }),
+    '/api/cloud/upload_title': (route, url) => {
+      expect(running).toBe(false);
+      running = reportRunning = true;
+      const params = Object.fromEntries(url.searchParams);
+      uploads.push(params);
+      archived.splice(0, archived.length, ...payloadSaves
+        .filter(save => !params.id || params.id === save.title_id)
+        .map(save => [save.title_id, save.uid]));
+      return json(route, { ok: true });
+    },
+  }, first);
+
+  await page.locator('#svs .title-dots').click();
+  await page.locator('#ctxmenu').getByText('Back Up All Profiles', { exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Back Up All Profiles' });
+  await expect(dialog).toContainText('This game’s console saves');
+  await dialog.getByRole('button', { name: 'Cloud' }).click();
+  await expect(page.locator('#log')).toContainText('2/2 archives saved', { timeout: 10000 });
+  expect(archived).toEqual([[game, first], [game, second]]);
+  await page.locator('#bulkAllProfiles').click();
+  await dialog.getByRole('button', { name: 'Cloud' }).click();
+  await expect(page.locator('#log')).toContainText('3/3 archives saved', { timeout: 10000 });
+  expect(uploads).toEqual([{ id: game, profiles: 'all', mode: 'enc' }, { profiles: 'all', mode: 'enc' }]);
+  expect(archived).toEqual([[game, first], [game, second], [otherGame, second]]);
+  await expect(page.locator('#curuser')).toHaveText('First');
+});
+
+test.describe('mobile layout', () => {
+  test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+
+  test('save list, profiles and backup options remain accessible by touch', async ({ page }) => {
+    const first = '10000000', second = '10000001';
+    const saves = [
+      { title_id: 'PPSA01234', title_name: 'Длинное название игры на узком экране', uid: first, type: 'ps5', save_name: 'FIRST_SLOT' },
+      { title_id: 'CUSA01234', title_name: 'PS4 game', uid: first, type: 'ps4', save_name: 'PS4_SLOT' },
+      { title_id: 'PPSA05678', title_name: 'Another profile’s game', uid: second, type: 'ps5', save_name: 'SECOND_SLOT' },
+    ];
+    const mounts = [];
+    let unmounts = 0;
+    await openApp(page, {
+      '/api/users': route => json(route, { users: [
+        { id: first, name: 'FirstPlayer' }, { id: second, name: 'Игрок с длинным ником' },
+      ] }),
+      '/api/saves': route => json(route, { saves }),
+      '/api/mount': (route, url) => {
+        mounts.push(Object.fromEntries(url.searchParams));
+        return json(route, {
+          title_id: saves[0].title_id, save_title: saves[0].title_name,
+          files: [{ name: 'very_long_filename_that_wraps_on_narrow_displays.dat', size: 12 }],
+        });
+      },
+      '/api/unmount': route => {
+        unmounts++;
+        return json(route, { ok: true });
+      },
+    }, first);
+    await expect(page.getByText('FIRST_SLOT', { exact: true })).toBeVisible();
+    await expect(page.locator('.main .right')).toBeHidden();
+    await page.locator('#mobileBulkButton').tap();
+    await expect(page.locator('#bulkAllProfiles')).toBeVisible();
+    await expect(page.locator('#bulkDumpAll')).toBeVisible();
+    await page.locator('#svs .bulk-check').tap({ position: { x: 4, y: 22 } });
+    await expect(page.getByRole('checkbox', { name: 'Select PPSA01234 for backup' })).toBeChecked();
+    expect(mounts).toEqual([]);
+    await page.locator('#bulkAllProfiles').tap();
+    const dialog = page.getByRole('dialog', { name: 'Back Up All Profiles' });
+    await expect(dialog.getByRole('button', { name: 'Cloud' })).toBeVisible();
+    await dialog.getByRole('button', { name: 'Cancel' }).tap();
+    await page.locator('#mobileBulkButton').tap();
+    await expect(page.locator('#bulkBar')).toBeHidden();
+
+    await page.locator('#svs .title-dots').tap();
+    const menu = page.locator('#ctxmenu');
+    await expect(menu.getByText('Cloud Backup All', { exact: true })).toBeVisible();
+    const rect = await menu.boundingBox();
+    expect(rect.x).toBeGreaterThanOrEqual(0);
+    expect(rect.x + rect.width).toBeLessThanOrEqual(390);
+    await page.keyboard.press('Escape');
+
+    await page.getByText('FIRST_SLOT', { exact: true }).tap();
+    await expect(page.locator('#drawer')).toBeHidden();
+    await expect(page.getByText('very_long_filename_that_wraps_on_narrow_displays.dat', { exact: false })).toBeVisible();
+    expect(mounts).toEqual([{ idx: '0', uid: first }]);
+    await page.locator('#mobileOptionsButton').tap();
+    await expect(page.locator('#optsmenu').getByText('Dump to USB', { exact: true })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await page.locator('.mobile-back').tap();
+    await expect(page.getByText('FIRST_SLOT', { exact: true })).toBeVisible();
+    await page.locator('#ptab4').tap();
+    await expect(page.getByText('PS4_SLOT', { exact: true })).toBeVisible();
+    expect(unmounts).toBe(1);
+    await page.locator('#ptab5').tap();
+    await page.locator('#userButton').tap();
+    await page.locator('#userdd').getByRole('button', { name: 'Игрок с длинным ником' }).tap();
+    await expect(page.getByText('SECOND_SLOT', { exact: true })).toBeVisible();
+    await expect(page.getByText('FIRST_SLOT', { exact: true })).toBeHidden();
+  });
+
+  test('navigation, settings and terminal fit a narrow phone and landscape layout', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 568 });
+    await openApp(page, {
+      '/api/settings/cloud': route => json(route, { config: { provider: 'ftp' } }),
+    });
+    const mobileNav = page.getByRole('navigation', { name: 'Mobile navigation' });
+    await expect(mobileNav).toBeVisible();
+    await mobileNav.getByRole('button', { name: 'Import', exact: true }).tap();
+    await expect(page.getByRole('button', { name: 'Browse File', exact: true })).toBeVisible();
+    await mobileNav.getByRole('button', { name: 'More', exact: true }).tap();
+    await page.locator('#mobmenu').getByRole('button', { name: 'Encrypt', exact: true }).tap();
+    await expect(page.getByRole('button', { name: 'Browse ZIP', exact: true })).toBeVisible();
+    await mobileNav.getByRole('button', { name: 'Settings', exact: true }).tap();
+    await expect(page.locator('#setFtpHost')).toBeVisible();
+    await expect(page.locator('#setFtpHost')).toHaveCSS('font-size', '16px');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+    expect(await page.locator('#ct').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+
+    await expect(page.locator('#log')).toBeHidden();
+    await page.locator('#mobileLogButton').tap();
+    await expect(page.locator('#log')).toBeVisible();
+    await page.locator('#mobileLogButton').tap();
+    await mobileNav.getByRole('button', { name: 'Saves', exact: true }).tap();
+    await page.setViewportSize({ width: 667, height: 375 });
+    await page.locator('#mobileBulkButton').tap();
+    await expect(page.locator('#bulkAllProfiles')).toBeVisible();
+    const list = await page.locator('#svs').boundingBox();
+    expect(list.height).toBeGreaterThan(40);
+  });
 });
