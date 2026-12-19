@@ -114,6 +114,9 @@ When `auto_backup.enabled` is true, Garlic SaveMgr starts a watcher thread. It p
 
 Auto upload behavior:
 
+- Encrypted archives remain the default. Enable `auto_backup.decrypted` in Settings to use `_auto_dec.zip` archives for automatic backups, with recovered SFO and geometry metadata. Manual Cloud backups remain encrypted; decrypted automatic backups stage files temporarily on the console and do not write the mounted image back.
+- Import accepts classic ZIP archives containing multiple decrypted save folders or encrypted images (and their PS4 companion keys). Every save is imported separately into the profile selected in the browser. Stored local ZIPs are verified in chunks (classic ZIP, below 4 GiB); compressed ZIP expansion retains the existing 512 MiB browser limit. Raw uploads retain the 11 GiB limit.
+
 - Local, USB, and FTP store each profile's ZIP under `<target>/<TitleID>/<ProfileNickname>/`, for example `PPSA01234/Player-One/`. Garlic reads the nickname from the local console profile. If the nickname is missing, it uses `User~<UserID>`. If nicknames collide or a name is reserved, Garlic appends the local ID to the folder name. Local and USB write `.tmp` files first, then rename them when complete. Retention applies separately inside each profile's folder.
 - Google Drive browser mode writes pending ZIPs to `/data/garlic/cloud_queue/`. When the Settings page is open with valid Drive auth, it uploads each profile's ZIP to `<configured Drive folder>/<TitleID>/<ProfileNickname>/`, creating folders as needed.
 - Existing archives in `all` and legacy pending Drive backups remain accessible in their existing layouts.

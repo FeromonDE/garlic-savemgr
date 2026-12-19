@@ -47,6 +47,7 @@
  #include "CMP/pfs_diagnostics.h"
  #include "CMP/instance_control.h"
  #include "CMP/title_names.h"
+ #include "CMP/second_layer.h"
 #ifndef GARLIC_VERSION
 #define GARLIC_VERSION "unversioned"
 #endif
@@ -170,6 +171,7 @@
  int g_mounted = 0;
  static int g_mounted_idx = -1;
  static int g_mounted_usb_folder = 0;
+ static int g_mount_discard_changes = 0;
  static char g_mounted_uid[16];
  static char g_mounted_title[sizeof(((save_entry_t *)0)->title_id)];
  static char g_mounted_save[sizeof(((save_entry_t *)0)->save_name)];
@@ -283,6 +285,7 @@
      int poll_seconds;
      int settle_seconds;
      int queue_for_browser_drive;
+     int decrypted;
  } cloud_auto_config_t;
 
  typedef struct {
@@ -557,6 +560,7 @@
          json_get_int_default(json, "poll_seconds", cfg->auto_backup.poll_seconds));
      cfg->auto_backup.settle_seconds = json_get_object_int_default(json, "auto_backup", "settle_seconds",
          json_get_int_default(json, "settle_seconds", cfg->auto_backup.settle_seconds));
+     cfg->auto_backup.decrypted = json_get_object_bool_default(json, "auto_backup", "decrypted", 0);
      cfg->auto_backup.queue_for_browser_drive = json_get_object_bool_default(json, "auto_backup", "queue_for_browser_drive",
          json_get_bool_default(json, "queue_for_browser_drive", cfg->auto_backup.queue_for_browser_drive));
      free(json);
@@ -663,6 +667,7 @@
          "    \"auto_enabled\": %s,\n"
          "    \"poll_seconds\": %d,\n"
          "    \"settle_seconds\": %d,\n"
+         "    \"decrypted\": %s,\n"
          "    \"queue_for_browser_drive\": %s\n"
          "  },\n"
          "  \"backup_targets\": {\n"
@@ -701,6 +706,7 @@
          cfg->auto_backup.enabled ? "true" : "false",
          cfg->auto_backup.poll_seconds,
          cfg->auto_backup.settle_seconds,
+         cfg->auto_backup.decrypted ? "true" : "false",
          cfg->auto_backup.queue_for_browser_drive ? "true" : "false",
          cfg->targets.keep_last,
          cfg->targets.local.enabled ? "true" : "false", local_path,
@@ -768,6 +774,7 @@
          json_get_int_default(json, "poll_seconds", cfg->auto_backup.poll_seconds));
      cfg->auto_backup.settle_seconds = json_get_object_int_default(json, "auto_backup", "settle_seconds",
          json_get_int_default(json, "settle_seconds", cfg->auto_backup.settle_seconds));
+     cfg->auto_backup.decrypted = json_get_object_bool_default(json, "auto_backup", "decrypted", 0);
      cfg->auto_backup.queue_for_browser_drive = json_get_object_bool_default(json, "auto_backup", "queue_for_browser_drive",
          json_get_bool_default(json, "queue_for_browser_drive", cfg->auto_backup.queue_for_browser_drive));
 
@@ -1705,6 +1712,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
  static int mount_save(int idx) {
      g_mount_error[0] = 0;
      if (g_mounted) return -1;
+     g_mount_discard_changes = 0;
      ps5param_clear_cache(); g_image_fresh = 0;
      if (idx < 0 || idx >= g_save_count) return -2;
 
@@ -1923,16 +1931,19 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      }
      sync();
 
-     /* Copy modified save back to original location */
+     /* Read-only backup mounts discard the temporary image; never copy it back. */
      if (g_local_copy[0] && g_mounted_path[0]) {
-         printf("[GarlicMgr] Copying back %s -> %s\n", g_local_copy, g_mounted_path);
-         copy_file(g_local_copy, g_mounted_path);
+         if (!g_mount_discard_changes) {
+             printf("[GarlicMgr] Copying back %s -> %s\n", g_local_copy, g_mounted_path);
+             copy_file(g_local_copy, g_mounted_path);
+         }
          unlink(g_local_copy);
      }
 
      g_mounted = 0;
      g_mounted_idx = -1;
      g_mounted_usb_folder = 0;
+     g_mount_discard_changes = 0;
      g_mounted_uid[0] = 0;
      g_mounted_title[0] = 0;
      g_mounted_save[0] = 0;
@@ -3184,6 +3195,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
  }
 
  static int zip_write_files(zip_sink_t *sink, const zip_file_t *files, int nfiles, char *iobuf) {
+     if (nfiles <= 0 || nfiles > UINT16_MAX) return -1;
      zip_entry_t *entries = malloc(nfiles * sizeof(zip_entry_t));
      if (!entries) return -1;
 
@@ -3193,12 +3205,16 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          snprintf(e->name, sizeof(e->name), "%s", files[i].name);
 
          struct stat st;
-         if (stat(files[i].path, &st) < 0) { e->size = 0; e->crc = 0; e->offset = offset; continue; }
+         if (stat(files[i].path, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+             (uint64_t)offset + 46 + strlen(e->name) + (uint64_t)st.st_size > UINT32_MAX) {
+             free(entries);
+             return -1;
+         }
          e->size = (uint32_t)st.st_size;
          e->offset = offset;
 
          int fd = open(files[i].path, O_RDONLY);
-         if (fd < 0) { e->crc = 0; continue; }
+         if (fd < 0) { free(entries); return -1; }
 
          /* Stream: compute CRC while sending */
          uint16_t nlen = strlen(e->name);
@@ -3218,7 +3234,13 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          uint32_t crc = 0xFFFFFFFF;
          char *buf = iobuf;
          ssize_t nr;
-         while ((nr = read(fd, buf, BUF_SIZE)) > 0) {
+         uint64_t read_total = 0;
+         while ((nr = read(fd, buf, BUF_SIZE)) != 0) {
+             if (nr < 0 && errno == EINTR) continue;
+             if (nr < 0 || read_total + (uint64_t)nr > e->size) {
+                 close(fd); free(entries); return -1;
+             }
+             read_total += (uint64_t)nr;
              for (ssize_t j = 0; j < nr; j++) {
                  crc ^= (uint8_t)buf[j];
                  for (int k = 0; k < 8; k++)
@@ -3231,6 +3253,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
              }
          }
          close(fd);
+         if (read_total != e->size) { free(entries); return -1; }
          crc ^= 0xFFFFFFFF;
          e->crc = crc;
 
@@ -3254,7 +3277,8 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          uint16_t nlen = strlen(e->name);
          uint8_t cd[46]; memset(cd, 0, 46);
          cd[0]=0x50; cd[1]=0x4b; cd[2]=0x01; cd[3]=0x02;
-         cd[4]=20; cd[6]=20;
+         cd[4]=20; cd[6]=20; cd[8]=0x08; /* match local header */
+         if ((uint64_t)offset + 46 + nlen + 22 > UINT32_MAX) { free(entries); return -1; }
          memcpy(cd+16, &e->crc, 4);
          memcpy(cd+20, &e->size, 4);
          memcpy(cd+24, &e->size, 4);
@@ -3792,6 +3816,173 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      free(names);
      free(allocs);
      free(zfiles);
+ }
+
+ static int cloud_collect_title_files_decrypted(const char *title_id, const char *uid, zip_file_t **out_files,
+                                                char ***out_names, char ***out_allocs,
+                                                int *out_nfiles, int *out_nallocs,
+                                                char *stage_root, size_t stage_root_sz,
+                                                char *err, size_t err_sz) {
+     *out_files = NULL;
+     *out_names = NULL;
+     *out_allocs = NULL;
+     *out_nfiles = 0;
+     *out_nallocs = 0;
+     size_t capacity = MAX_ZIP_ENTRIES;
+     zip_file_t *zfiles = calloc(capacity, sizeof(zip_file_t));
+     char **names = calloc(capacity, sizeof(char *));
+     char **allocs = calloc(capacity, sizeof(char *));
+     if (!zfiles || !names || !allocs) {
+         free(zfiles); free(names); free(allocs);
+         snprintf(err, err_sz, "Out of memory");
+         return -1;
+     }
+     int nfiles = 0, nallocs = 0;
+     int mounted_here = 0;
+     if (!valid_profile_id(uid)) {
+         snprintf(err, err_sz, "Invalid backup profile");
+         goto fail;
+     }
+     recursive_mkdir("/data/garlic/tmp");
+     snprintf(stage_root, stage_root_sz, "/data/garlic/tmp/dec-auto-%s-%s-XXXXXX", title_id, uid);
+     if (!mkdtemp(stage_root)) {
+         stage_root[0] = 0;
+         snprintf(err, err_sz, "Cannot create decrypted backup staging directory");
+         goto fail;
+     }
+     for (int i = 0; i < g_save_count; i++) {
+         if (!system_title_save(&g_saves[i], title_id, uid)) continue;
+         if (g_mounted) {
+             snprintf(err, err_sz, "Cannot start decrypted backup while a save is mounted");
+             goto fail;
+         }
+         if (mount_save(i) < 0) {
+             snprintf(err, err_sz, "Cannot mount %s for decrypted backup", g_saves[i].save_name);
+             goto fail;
+         }
+         mounted_here = 1;
+         g_mount_discard_changes = 1;
+         char save_dir[MAX_PATH_LEN];
+         if (snprintf(save_dir, sizeof(save_dir), "%s/%s", stage_root, g_saves[i].save_name) >= (int)sizeof(save_dir)) {
+             snprintf(err, err_sz, "Save staging path is too long");
+             goto fail;
+         }
+         struct stat existing;
+         if (lstat(save_dir, &existing) == 0) {
+             snprintf(err, err_sz, "Duplicate save name for profile");
+             goto fail;
+         }
+         if (copy_dir_recursive_impl(g_mount_point, save_dir, 1) < 0) {
+             snprintf(err, err_sz, "Cannot export decrypted files for %s", g_saves[i].save_name);
+             goto fail;
+         }
+         if (ps5param_cached_for_mount(g_mount_point)) {
+             char sfo_path[MAX_PATH_LEN];
+             snprintf(sfo_path, sizeof(sfo_path), "%s/sce_sys/param.sfo", save_dir);
+             if (install_sfo_file(sfo_path, ps5param_cache_data(), ps5param_cache_size()) < 0) {
+                 snprintf(err, err_sz, "Cannot restore param.sfo for %s", g_saves[i].save_name);
+                 goto fail;
+             }
+         }
+         char staged_sfo[MAX_PATH_LEN];
+         sfo_info_t staged_info;
+         snprintf(staged_sfo, sizeof(staged_sfo), "%s/sce_sys/param.sfo", save_dir);
+         if (parse_sfo(staged_sfo, &staged_info) < 0 || !staged_info.title_id[0] || !staged_info.dir_name[0]) {
+             snprintf(err, err_sz, "Cannot recover param.sfo for %s", g_saves[i].save_name);
+             goto fail;
+         }
+         char metadata[CHIVES_MAX_JSON];
+         int metadata_len = chives_export_json(g_local_copy[0] ? g_local_copy : g_mounted_path,
+                                               g_mount_point, metadata, sizeof(metadata));
+         if (metadata_len < 0) {
+             snprintf(err, err_sz, "Cannot read original PFS geometry for %s", g_saves[i].save_name);
+             goto fail;
+         }
+         if (metadata_len > 0) {
+             char metadata_path[MAX_PATH_LEN];
+             snprintf(metadata_path, sizeof(metadata_path), "%s/chives.json", save_dir);
+             int fd = open(metadata_path, O_CREAT | O_WRONLY | O_TRUNC, 0777);
+             if (fd < 0 || write(fd, metadata, (size_t)metadata_len) != metadata_len) {
+                 if (fd >= 0) close(fd);
+                 snprintf(err, err_sz, "Cannot write chives.json for %s", g_saves[i].save_name);
+                 goto fail;
+             }
+             close(fd);
+         }
+         zip_entry_t *tmp_entries = malloc(MAX_ZIP_ENTRIES * sizeof(zip_entry_t));
+         if (!tmp_entries) {
+             snprintf(err, err_sz, "Out of memory");
+             goto fail;
+         }
+         int tmp_count = 0;
+         collect_files(save_dir, "", tmp_entries, &tmp_count);
+         if (tmp_count == MAX_ZIP_ENTRIES) {
+             free(tmp_entries);
+             snprintf(err, err_sz, "Too many files for decrypted backup");
+             goto fail;
+         }
+         for (int f = 0; f < tmp_count; f++) {
+             if (nfiles >= (int)capacity) {
+                 free(tmp_entries);
+                 snprintf(err, err_sz, "Too many files for decrypted backup");
+                 goto fail;
+             }
+             names[nfiles] = malloc(512);
+             if (!names[nfiles]) {
+                 free(tmp_entries);
+                 snprintf(err, err_sz, "Out of memory");
+                 goto fail;
+             }
+             if (snprintf(names[nfiles], 512, "%s/%s/%s", title_id, g_saves[i].save_name, tmp_entries[f].name) >= 512) {
+                 free(names[nfiles]);
+                 free(tmp_entries);
+                 snprintf(err, err_sz, "ZIP entry path is too long");
+                 goto fail;
+             }
+             char full_path[MAX_PATH_LEN];
+             if (snprintf(full_path, sizeof(full_path), "%s/%s", save_dir, tmp_entries[f].name) >= (int)sizeof(full_path)) {
+                 free(names[nfiles]);
+                 free(tmp_entries);
+                 snprintf(err, err_sz, "Staged file path is too long");
+                 goto fail;
+             }
+             zfiles[nfiles].path = strdup(full_path);
+             if (!zfiles[nfiles].path) {
+                 free(names[nfiles]);
+                 free(tmp_entries);
+                 snprintf(err, err_sz, "Out of memory");
+                 goto fail;
+             }
+             zfiles[nfiles].name = names[nfiles];
+             allocs[nallocs++] = (char *)zfiles[nfiles].path;
+             nfiles++;
+         }
+         free(tmp_entries);
+         if (unmount_save() < 0) {
+             snprintf(err, err_sz, "Cannot unmount decrypted backup save");
+             goto fail;
+         }
+         mounted_here = 0;
+     }
+     if (nfiles == 0) {
+         snprintf(err, err_sz, "No system saves found for this title");
+         goto fail;
+     }
+     *out_files = zfiles;
+     *out_names = names;
+     *out_allocs = allocs;
+     *out_nfiles = nfiles;
+     *out_nallocs = nallocs;
+     return 0;
+ fail:
+     if (mounted_here && g_mounted) unmount_save();
+     cloud_free_title_files(names, allocs, nfiles, nallocs, zfiles);
+     if (stage_root[0]) {
+         delete_recursive(stage_root);
+         rmdir(stage_root);
+         stage_root[0] = 0;
+     }
+     return -1;
  }
 
  static int cloud_zip_files_to_memory(const zip_file_t *files, int nfiles, char *iobuf,
@@ -4387,6 +4578,8 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          char single_names[2][512], bin_path[MAX_PATH_LEN] = {0};
          char **names = NULL, **allocs = NULL;
          int nfiles = 0, nallocs = 0;
+         int decrypted_auto = job->auto_job && cfg.auto_backup.decrypted && job->is_title && uid[0];
+         char stage_root[MAX_PATH_LEN] = {0};
 
          pthread_mutex_lock(&g_mtx);
          if (p == 0 && g_mounted && unmount_save() < 0) {
@@ -4397,8 +4590,13 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          scan_saves();
          if (!profiles) cloud_profile_folder(title_id, uid, manual_folder);
          if (job->is_title) {
-             cloud_collect_title_files(title_id, uid, &files, &names, &allocs,
-                                       &nfiles, &nallocs, archive_err, sizeof(archive_err));
+             if (decrypted_auto)
+                 cloud_collect_title_files_decrypted(title_id, uid, &files, &names, &allocs,
+                                                     &nfiles, &nallocs, stage_root, sizeof(stage_root),
+                                                     archive_err, sizeof(archive_err));
+             else
+                 cloud_collect_title_files(title_id, uid, &files, &names, &allocs,
+                                           &nfiles, &nallocs, archive_err, sizeof(archive_err));
          } else {
              for (int i = 0; i < g_save_count; i++) {
                  const save_entry_t *save = &g_saves[i];
@@ -4410,11 +4608,13 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              }
              if (!files) snprintf(archive_err, sizeof(archive_err), "Cannot read save file");
          }
+         int mount_failed = decrypted_auto && g_mounted && g_mount_discard_changes;
          pthread_mutex_unlock(&g_mtx);
 
          char suffix[132];
          if (job->is_title)
-             snprintf(suffix, sizeof(suffix), "%s", uid[0] && job->auto_job ? "auto_enc" : "all_enc");
+             snprintf(suffix, sizeof(suffix), "%s", decrypted_auto ? "auto_dec" :
+                      (uid[0] && job->auto_job ? "auto_enc" : "all_enc"));
          else
              snprintf(suffix, sizeof(suffix), "%.127s_enc", job->save.save_name);
          backup_archive_name(filename, sizeof(filename), stamp, title_id, uid[0] ? folder : "", suffix);
@@ -4435,6 +4635,14 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
                  snprintf(err, sizeof(err), "%s/%s: %.190s", title_id, target_user, archive_err);
          }
          if (job->is_title) cloud_free_title_files(names, allocs, nfiles, nallocs, files);
+         if (stage_root[0]) {
+             delete_recursive(stage_root);
+             rmdir(stage_root);
+         }
+         if (mount_failed) {
+             /* Stop rather than mount a later profile into an uncertain native mount. */
+             break;
+         }
      }
 
  done:
@@ -5185,11 +5393,14 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      snprintf(filename, 300, "%.*s", (int)(separator ? separator - id : strlen(id)), id);
      title[0] = 0;
      size_t len = strlen(filename);
-     const char suffix[] = "_auto_enc";
-     if (!separator || !folder[0] || len <= BACKUP_STAMP_LEN + sizeof(suffix) ||
-         !backup_name_has_stamp(filename) || strcmp(filename + len - sizeof(suffix) + 1, suffix))
+     const size_t suffix_len = sizeof("_auto_enc") - 1;
+     if (!separator || !folder[0] || len <= BACKUP_STAMP_LEN + suffix_len + 1 ||
+         !backup_name_has_stamp(filename))
          return;
-     char *end = filename + len - sizeof(suffix) + 1;
+     char *end = filename + len - suffix_len;
+     const char *suffix = !strcmp(end, "_auto_dec") ? "auto_dec" :
+                          !strcmp(end, "_auto_enc") ? "auto_enc" : NULL;
+     if (!suffix) return;
      const char *start = filename + BACKUP_STAMP_LEN + 1;
      const char *uid = end;
      while (uid > start && uid[-1] != '_') uid--;
@@ -5200,7 +5411,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      snprintf(title, 32, "%.*s", (int)(uid - start - 1), start);
      char stamp[BACKUP_STAMP_LEN + 1];
      snprintf(stamp, sizeof(stamp), "%.*s", BACKUP_STAMP_LEN, filename);
-     backup_archive_name(filename, 300, stamp, title, folder, "auto_enc");
+     backup_archive_name(filename, 300, stamp, title, folder, suffix);
      filename[strlen(filename) - 4] = 0; /* The queue API returns names without .zip. */
  }
 
@@ -9245,6 +9456,23 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
                 sfo.title_id, sfo.dir_name, sfo.main_title, (unsigned long long)sfo.blocks,
                 sfo.format, g_enc_ps4 ? "(PS4)" : "(PS5)");
 
+         if (!g_enc_ps4 && g_image_fresh &&
+             strcmp(g_mounted_path, "/data/save_files/_tmp_enc") == 0) {
+             char layer_err[256] = {0};
+             int packed = second_layer_pack_mount(g_mount_point, sfo.title_id,
+                                                  layer_err, sizeof(layer_err));
+             if (packed < 0) {
+                 char escaped[512], json[768];
+                 chives_escape(layer_err, escaped, sizeof(escaped));
+                 snprintf(json, sizeof(json), "{\"error\":\"%s\"}", escaped);
+                 http_json(sock, json);
+                 return;
+             }
+             if (packed > 0)
+                 logprintf("[GarlicMgr] GTA6 second layer packed for %s (%d files)\n",
+                           sfo.title_id, packed);
+         }
+
          /* Read local account_id from registry */
          uint64_t local_aid = 0;
          int owner_result = patch_import_sfo_owner(sfo_path, sfo.account_id, uid_hex, uid, g_enc_ps4, &local_aid);
@@ -9616,6 +9844,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
 
              int ret = mount_save(idx);
              if (ret < 0) continue;
+             g_mount_discard_changes = 1;
 
              char metadata[CHIVES_MAX_JSON];
              int metadata_len=chives_export_json(g_local_copy[0] ? g_local_copy : g_mounted_path,

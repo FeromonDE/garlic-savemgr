@@ -51,21 +51,35 @@ function makeSfo(format, width) {
   return sfo;
 }
 
-function storedZip(entries) {
+function crc32(bytes) {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function storedZip(entries, descriptor = false) {
   const parts = [], directory = [];
   let offset = 0;
   for (const [name, value] of entries) {
-    const path = Buffer.from(name), data = Buffer.from(value);
+    const path = Buffer.from(name), data = Buffer.from(value), crc = crc32(data);
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x04034b50, 0);
     local.writeUInt16LE(20, 4);
-    local.writeUInt32LE(data.length, 18);
-    local.writeUInt32LE(data.length, 22);
+    if (descriptor) local.writeUInt16LE(8, 6);
+    else {
+      local.writeUInt32LE(crc, 14);
+      local.writeUInt32LE(data.length, 18);
+      local.writeUInt32LE(data.length, 22);
+    }
     local.writeUInt16LE(path.length, 26);
     const central = Buffer.alloc(46);
     central.writeUInt32LE(0x02014b50, 0);
     central.writeUInt16LE(20, 4);
     central.writeUInt16LE(20, 6);
+    central.writeUInt32LE(crc, 16);
     central.writeUInt32LE(data.length, 20);
     central.writeUInt32LE(data.length, 24);
     central.writeUInt16LE(path.length, 28);
@@ -73,6 +87,16 @@ function storedZip(entries) {
     parts.push(local, path, data);
     directory.push(central, path);
     offset += local.length + path.length + data.length;
+    if (descriptor) {
+      // v2.0.11 archives had a local descriptor but no central directory flag.
+      const dd = Buffer.alloc(16);
+      dd.writeUInt32LE(0x08074b50, 0);
+      dd.writeUInt32LE(crc, 4);
+      dd.writeUInt32LE(data.length, 8);
+      dd.writeUInt32LE(data.length, 12);
+      parts.push(dd);
+      offset += dd.length;
+    }
   }
   const cd = Buffer.concat(directory);
   const end = Buffer.alloc(22);
@@ -791,4 +815,146 @@ test.describe('mobile layout', () => {
     const list = await page.locator('#svs').boundingBox();
     expect(list.height).toBeGreaterThan(40);
   });
+});
+
+for (const count of [1, 2]) {
+  test(`decrypted ZIP import processes ${count} save folder${count === 1 ? '' : 's'}`, async ({ page }) => {
+    const geometries = [];
+    const finished = [];
+    const uploads = [];
+    let encryptedUploads = 0;
+    await openApp(page, {
+      '/api/transfer_begin': route => json(route, { ok: true, id: '0123456789abcdef' }),
+      '/api/transfer_end': route => json(route, { ok: true }),
+      '/api/create_pfs': async route => {
+        geometries.push(route.request().postDataJSON());
+        await json(route, { ok: true, key_recovered: true, native_allocation: true });
+      },
+      '/api/upload_file': (route, url) => {
+        uploads.push(url.searchParams.get('name'));
+        return json(route, { ok: true });
+      },
+      '/api/import_check': route => json(route, { exists: false }),
+      '/api/import_finish': async route => {
+        finished.push(route.request().url());
+        await json(route, { ok: true, title_id: 'PPSA25642', dir_name: 'AchievementsSaveData', exists: false, warning: '' });
+      },
+      '/api/import_encrypted': async route => {
+        encryptedUploads++;
+        await json(route, { error: 'decrypted ZIP must not use the encrypted-image endpoint' });
+      },
+    });
+    const entries = [];
+    for (let i = 0; i < count; i++) {
+      entries.push(
+        [`sdimg_SAVE${i}/chives.json`, JSON.stringify(oldChives)],
+        [`sdimg_SAVE${i}/chives.dat`, Buffer.from(`inner metadata ${i}`)],
+        [`sdimg_SAVE${i}/sce_sys/param.sfo`, makeSfo(0x0004, 8)],
+        [`sdimg_SAVE${i}/sce_sys/keystone`, Buffer.alloc(96)],
+        [`sdimg_SAVE${i}/SARC0000`, Buffer.alloc(2233, i + 1)],
+      );
+    }
+    await page.evaluate(async ({ zip, name }) => {
+      await importEncrypted([new File([new Uint8Array(zip)], name, {type: 'application/zip'})]);
+    }, {zip: Array.from(storedZip(entries)), name: 'V2.1 PPSA38500.zip'});
+    expect(geometries).toHaveLength(count);
+    expect(finished).toHaveLength(count);
+    expect(finished.every(url => new URL(url).searchParams.get("uid") === "18c60ea3")).toBe(true);
+    expect(uploads.filter(name => name === 'chives.dat')).toHaveLength(count);
+    expect(encryptedUploads).toBe(0);
+    if (count === 1) await expect(page.locator('#log')).toContainText('Import complete: PPSA25642/AchievementsSaveData (new)');
+    else await expect(page.locator('#log')).toContainText(`Import: ${count} succeeded, 0 failed, 0 skipped`);
+  });
+}
+
+test('legacy encrypted multi-save ZIP imports each raw PS5 image into selected profile separately', async ({ page }) => {
+  const imported = [];
+  let decryptedCreateCalls = 0;
+  await openApp(page, {
+    '/api/transfer_begin': route => json(route, { ok: true, id: '0123456789abcdef' }),
+    '/api/transfer_end': route => json(route, { ok: true }),
+    '/api/import_encrypted': async route => {
+      imported.push(route.request().url());
+      await json(route, { ok: true, title_id: 'PPSA38500', dir_name: 'SARC0000', match: true, exists: false });
+    },
+    '/api/import_finish': route => json(route, {
+      ok: true, title_id: 'PPSA38500', dir_name: 'SARC0000', exists: false, warning: '',
+    }),
+    '/api/create_pfs': async route => {
+      decryptedCreateCalls++;
+      await json(route, { ok: true });
+    },
+  });
+  await page.evaluate(async zip => {
+    await importEncrypted([new File([new Uint8Array(zip)], 'Grand_Theft_Auto_VI_PPSA38500_enc.zip', {type: 'application/zip'})]);
+  }, Array.from(storedZip([
+    ['sdimg_SAVEDATASARC0000', Buffer.alloc(128, 2)],
+    ['sdimg_SAVEDATASARC0001', Buffer.concat([Buffer.from([2]), Buffer.alloc(255, 3)])],
+    ['sdimg_sce_sdmemory', Buffer.concat([Buffer.from([2]), Buffer.alloc(511, 4)])],
+  ], true)));
+  expect(imported).toHaveLength(3);
+  expect(imported.every(url => new URL(url).searchParams.get("uid") === "18c60ea3")).toBe(true);
+  expect(decryptedCreateCalls).toBe(0);
+  await expect(page.locator('#log')).toContainText('Import: 3 succeeded, 0 failed, 0 skipped');
+});
+
+test('decrypted automatic-backup setting defaults off and survives save', async ({ page }) => {
+  const config = {
+    enabled: false,
+    provider: 'ftp',
+    ftp: {},
+    auto_backup: { enabled: true, poll_seconds: 5, settle_seconds: 15, decrypted: false },
+    backup_targets: { local: { enabled: true, path: '/data/garlic/backups' } },
+    google_drive: {},
+  };
+  let saved = null;
+  await openApp(page, {
+    '/api/settings/cloud': async route => {
+      if (route.request().method() === 'POST') {
+        saved = route.request().postDataJSON();
+        config.auto_backup.decrypted = saved.auto_backup.decrypted;
+        return json(route, { ok: true });
+      }
+      return json(route, { config });
+    },
+  });
+  await page.locator('nav .tab[data-tab="settings"]').click();
+  const toggle = page.locator('#setAutoDecrypted');
+  await expect(toggle).toBeVisible();
+  await expect(toggle).not.toBeChecked();
+  await toggle.check();
+  await page.getByRole('button', { name: 'Save Settings', exact: true }).click();
+  await expect.poll(() => saved && saved.auto_backup.decrypted).toBe(true);
+  await expect(toggle).toBeChecked();
+});
+
+test('ZIP import rejects CRC corruption before any native upload', async ({page}) => {
+  let imported = 0;
+  await openApp(page, {'/api/import_encrypted': route => {
+    imported++;
+    return json(route, {ok: true, match: true});
+  }});
+  const archive = storedZip([['PPSA01234/sdimg_SAVE', Buffer.from([2, 0, 0, 0])]], true);
+  archive[30 + Buffer.byteLength('PPSA01234/sdimg_SAVE') + 1] ^= 0xff;
+  await page.evaluate(async data => {
+    await importEncrypted([new File([new Uint8Array(data)], 'corrupt.zip')]);
+  }, Array.from(archive));
+  expect(imported).toBe(0);
+  await expect(page.locator('#log')).toContainText('Invalid or unsupported ZIP');
+});
+
+test('ZIP import matches PS4 key by path and retains selected profile', async ({page}) => {
+  const calls = [];
+  await openApp(page, {
+    '/api/upload_key': route => { calls.push('key'); return json(route, {ok:true}); },
+    '/api/import_encrypted': (route, url) => {
+      calls.push(url.searchParams.get('uid') + ':' + url.searchParams.get('ps4'));
+      return json(route, {ok:true, match:true, exists:false, title_id:'CUSA01234', dir_name:'SLOT'});
+    },
+    '/api/import_finish': route => json(route, {ok:true, title_id:'CUSA01234', dir_name:'SLOT', exists:false}),
+  });
+  await page.evaluate(async data => {
+    await importEncrypted([new File([new Uint8Array(data)], 'ps4.zip')]);
+  }, Array.from(storedZip([['CUSA01234/SLOT.bin', Buffer.alloc(96)], ['CUSA01234/sdimg_SLOT', Buffer.from([1, 0])]])));
+  expect(calls).toEqual(['key', '18c60ea3:1']);
 });
