@@ -8,6 +8,16 @@ PS5 save decrypt/encrypt/browse with embedded web UI.
 2. Open `http://<ps5-ip>:8082` in your browser on your PC
 3. Drag and drop files into the browse tab to add/replace files
 
+## Firmware compatibility
+
+v2.0.13 is built against the upstream PS5 Payload SDK revision recorded in
+`sdk-revision.txt` (the upstream 14.23 support commit, also used in
+[amrly02's 14.23 build](https://github.com/amrly02/garlic-savemgr/releases/tag/fw-14.23)).
+The SDK retains its previous firmware support. This fork's build has not yet
+been tested on physical 14.23 hardware; it requires an already working,
+firmware-compatible payload environment. Profile-specific backup and import
+behavior is unchanged.
+
 ## Console profiles
 
 Choose a console profile in Browse before managing saves. Title export, manual cloud backup, USB dumps, deletion, and import use that profile. Switching profiles finalizes the save mounted in the browser.
