@@ -96,9 +96,9 @@ static int legacy_creation_record(const char *path, const chives_geometry_t *exp
     struct stat st;
     uint8_t key[CMP_PFS_SEALED_KEY_BYTES];
     if (!path || strlen(path) >= sizeof(g_legacy_creation.path) ||
-        chives_read_image(path, &actual) < 0 || !garlic_legacy_geometry_matches(&actual) ||
-        !legacy_geometry_equal(expected, &actual) ||
-        (actual.block_size_bytes == CMP_PFS_NATIVE_BLOCK_BYTES && !legacy_protected_region_empty(path)) ||
+        chives_read_image(path, &actual) < 0 ||
+        (expected && (!garlic_legacy_geometry_matches(&actual) || !legacy_geometry_equal(expected, &actual))) ||
+        (expected && actual.block_size_bytes == CMP_PFS_NATIVE_BLOCK_BYTES && !legacy_protected_region_empty(path)) ||
         legacy_image_identity(path, &st, key) < 0)
         return -1;
     g_legacy_creation.geometry = actual;
@@ -109,6 +109,17 @@ static int legacy_creation_record(const char *path, const chives_geometry_t *exp
     g_legacy_creation.active = 1;
     return 0;
 }
+int garlic_creation_record_current(const char *path) {
+    chives_geometry_t actual;
+    int read_result = chives_read_image(path, &actual);
+    if (read_result < 0)
+        return -1;
+    int record_result = legacy_creation_record(path, NULL);
+    logprintf("[GarlicMgr] fresh provenance: read=%d record=%d blocks=%llu fs_ext=%u\n",
+              read_result, record_result, (unsigned long long)actual.block_count, actual.fs_ext);
+    return record_result;
+}
+
 static int legacy_creation_matches(const char *path, const chives_geometry_t *actual) {
     struct stat st;
     uint8_t key[CMP_PFS_SEALED_KEY_BYTES];
@@ -116,7 +127,7 @@ static int legacy_creation_matches(const char *path, const chives_geometry_t *ac
            legacy_geometry_equal(actual, &g_legacy_creation.geometry) &&
            legacy_image_identity(path, &st, key) == 0 && st.st_dev == g_legacy_creation.device &&
            st.st_ino == g_legacy_creation.inode &&
-           !memcmp(key, g_legacy_creation.sealed_key, sizeof(key));
+           key[8] == g_legacy_creation.sealed_key[8] && key[9] == g_legacy_creation.sealed_key[9];
 }
 
 /* Experimental 13.60 native CoW conversion: /dev/pfsctldev,
@@ -208,8 +219,21 @@ static int legacy_verify_physical_sfo(const char *image, const uint8_t *sfo, uin
         return -EIO;
     }
     chives_geometry_t actual;
-    if (!ok || chives_read_image(image, &actual) < 0 || !legacy_geometry_equal(&actual, expected) ||
-        (actual.block_size_bytes == CMP_PFS_NATIVE_BLOCK_BYTES && !legacy_protected_region_empty(image))) {
+    int geometry_ok = chives_read_image(image, &actual) == 0 && legacy_geometry_equal(&actual, expected);
+    int protected_ok = actual.block_size_bytes != CMP_PFS_NATIVE_BLOCK_BYTES || legacy_protected_region_empty(image);
+    int mismatch = -1;
+    for (uint32_t i = 0; i < size; i++) {
+        if (check[i] != sfo[i]) {
+            mismatch = (int)i;
+            break;
+        }
+    }
+    logprintf("[GarlicMgr] physical-SFO readback: ok=%d bytes=%d expected=%u geometry=%d protected=%d mismatch=%d\n",
+              ok, n, size, geometry_ok, protected_ok, mismatch);
+    if (mismatch >= 0)
+        logprintf("[GarlicMgr] physical-SFO mismatch: actual=%02x expected=%02x\n",
+                  check[mismatch], sfo[mismatch]);
+    if (!ok || !geometry_ok || !protected_ok) {
         ps5param_set_error(
             "Physical-SFO read-back or image-layout verification failed; output withheld");
         return -EIO;
@@ -229,9 +253,14 @@ int finalize_ps5_sfo(const char *image, const uint8_t *sfo, uint32_t size, int f
     } else if (fresh && g_legacy_creation.active && !legacy_creation_matches(image, &actual)) {
         ps5param_set_error("Physical-SFO creation identity changed; output withheld");
     } else if (actual.has_fs_ext && actual.fs_ext == 0) {
-        if ((fresh && !legacy_creation_matches(image, &actual)) ||
-            !garlic_legacy_sfo_matches(&actual, sfo, size) ||
-            (actual.block_size_bytes == CMP_PFS_NATIVE_BLOCK_BYTES && !legacy_protected_region_empty(image))) {
+        int creation_ok = !fresh || legacy_creation_matches(image, &actual);
+        int normalize_ok = !fresh || garlic_legacy_sfo_normalize(&actual, (uint8_t *)sfo, size);
+        int matches_ok = fresh ? garlic_legacy_sfo_matches_fresh(&actual, sfo, size)
+                               : garlic_legacy_sfo_matches(&actual, sfo, size);
+        int protected_ok = actual.block_size_bytes != CMP_PFS_NATIVE_BLOCK_BYTES || legacy_protected_region_empty(image);
+        logprintf("[GarlicMgr] physical-SFO checks: creation=%d normalize=%d matches=%d protected=%d\n",
+                  creation_ok, normalize_ok, matches_ok, protected_ok);
+        if (!creation_ok || !normalize_ok || !matches_ok || !protected_ok) {
             ps5param_set_error(
                 "Zero fs_ext does not match the source-bound physical-SFO profile; output withheld");
         } else

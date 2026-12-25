@@ -3322,6 +3322,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      int auto_job;
      save_entry_t save;
      char title_id[32];
+     char watch_title_id[32]; /* auto watcher: original running app ID */
      char uid[16];
  } cloud_job_args_t;
 
@@ -4035,7 +4036,50 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      pthread_mutex_unlock(&g_auto_mtx);
  }
 
- static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_id) {
+ static int auto_title_id_valid(const char *title_id) {
+    if (!title_id || strlen(title_id) != 9) return 0;
+    if (strncmp(title_id, "PPSA", 4) != 0 && strncmp(title_id, "CUSA", 4) != 0) return 0;
+    return strspn(title_id + 4, "0123456789") == 5;
+}
+
+static void auto_save_title_id(const char *running, char *save_id, size_t save_sz) {
+    save_id[0] = 0;
+    if (strncmp(running, "PPSA", 4) == 0) {
+        char path[MAX_PATH_LEN];
+        snprintf(path, sizeof(path), "/system_data/priv/appmeta/%s/param.json", running);
+        int fd = open(path, O_RDONLY);
+        if (fd >= 0) {
+            struct stat st;
+            if (fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size <= 1024 * 1024) {
+                char *text = malloc((size_t)st.st_size + 1);
+                if (text) {
+                    ssize_t got = read(fd, text, st.st_size);
+                    if (got == st.st_size) {
+                        text[got] = 0;
+                        json_get_string(text, "titleIdForSharing", save_id, save_sz);
+                    }
+                    free(text);
+                }
+            }
+            close(fd);
+        }
+    } else if (strncmp(running, "CUSA", 4) == 0) {
+        char path[MAX_PATH_LEN];
+        snprintf(path, sizeof(path), "/system_data/priv/appmeta/%s/param.sfo", running);
+        int fd = open(path, O_RDONLY);
+        if (fd >= 0) {
+            off_t offset;
+            if (sfo_field_offset(fd, "INSTALL_DIR_SAVEDATA", 0, 9, &offset) == 0 &&
+                pread(fd, save_id, 9, offset) == 9)
+                save_id[9] = 0;
+            close(fd);
+        }
+    }
+    if (!auto_title_id_valid(save_id))
+        snprintf(save_id, save_sz, "%s", running);
+}
+
+static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_id) {
      title_id[0] = 0;
      if (out_app_id) *out_app_id = 0;
      int app_id = sceSystemServiceGetAppIdOfRunningBigApp();
@@ -4089,10 +4133,11 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      return count;
  }
 
- static int auto_trigger_title(const char *title_id, const cloud_config_t *cfg) {
+ static int auto_trigger_title(const char *title_id, const char *app_title, const cloud_config_t *cfg) {
      if(garlic_lifecycle_stopping())return -1;
      char err[256] = {0};
-     if (!cloud_title_is_watched(cfg, title_id)) return 0;
+     if (!cloud_title_is_watched(cfg, title_id) &&
+         !(app_title && app_title[0] && cloud_title_is_watched(cfg, app_title))) return 0;
      if (cfg->targets.local.enabled || cfg->targets.usb.enabled || cfg->targets.ftp_enabled ||
          (cfg->targets.drive_enabled && cfg->auto_backup.queue_for_browser_drive &&
           strcmp(cfg->drive.mode, "browser") == 0)) {
@@ -4101,6 +4146,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          job->is_title = 1;
          job->auto_job = 1;
          snprintf(job->title_id, sizeof(job->title_id), "%s", title_id);
+         if (app_title) snprintf(job->watch_title_id, sizeof(job->watch_title_id), "%s", app_title);
          if (cloud_start_job(job, err, sizeof(err)) < 0) {
              free(job);
              auto_set_result(title_id, "Auto backup failed: %s", err);
@@ -4119,7 +4165,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      snap->sig = auto_title_signature(title_id);
  }
 
- static void auto_on_title_closed(const char *closed, const cloud_config_t *cfg) {
+ static void auto_on_title_closed(const char *closed, const char *app_title, const cloud_config_t *cfg) {
      auto_set_result(closed, "Detected title close; waiting %ds for save settle",
                      cfg->auto_backup.settle_seconds);
      logprintf("[GarlicMgr] Auto: title closed %s, settling %ds\n",
@@ -4135,7 +4181,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      pthread_mutex_unlock(&g_mtx);
      if (changed) {
          logprintf("[GarlicMgr] Auto: saves changed for %s, uploading\n", closed);
-         auto_trigger_title(closed, cfg);
+         auto_trigger_title(closed, app_title, cfg);
      } else {
          auto_set_result(closed, "No save changes detected after close");
          logprintf("[GarlicMgr] Auto: no save changes for %s\n", closed);
@@ -4145,6 +4191,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
  static void *auto_watcher_thread(void *arg) {
      (void)arg;
      char last_running[32] = {0};
+     char last_app_title[32] = {0};
      int last_app_id = 0;
      pthread_mutex_lock(&g_auto_mtx);
      g_auto_state.watcher_running = 1;
@@ -4169,7 +4216,15 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              char running[32] = {0};
              int app_id = 0;
              int has_running = auto_get_running_title(running, sizeof(running), &app_id);
-             int watched = has_running && cloud_title_is_watched(&cfg, running);
+             char app_title[32];
+            snprintf(app_title, sizeof(app_title), "%s", running);
+            if (has_running) {
+                auto_save_title_id(app_title, running, sizeof(running));
+                if (strcmp(app_title, running) != 0)
+                    logprintf("[GarlicMgr] Auto: mapped app %s to save title %s\n", app_title, running);
+            }
+            int watched = has_running && (cloud_title_is_watched(&cfg, running) ||
+                                          cloud_title_is_watched(&cfg, app_title));
 
              pthread_mutex_lock(&g_auto_mtx);
              snprintf(g_auto_state.current_title, sizeof(g_auto_state.current_title),
@@ -4188,6 +4243,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
                      auto_snapshot_title_locked(running);
                      pthread_mutex_unlock(&g_mtx);
                      snprintf(last_running, sizeof(last_running), "%s", running);
+                     snprintf(last_app_title, sizeof(last_app_title), "%s", app_title);
                      last_app_id = app_id;
                      auto_set_result(running, "Watching running title %s", running);
                      logprintf("[GarlicMgr] Auto: watching %s (app 0x%x)\n", running, app_id);
@@ -4197,7 +4253,8 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
                  snprintf(closed, sizeof(closed), "%s", last_running);
                  last_running[0] = 0;
                  last_app_id = 0;
-                 auto_on_title_closed(closed, &cfg);
+                 auto_on_title_closed(closed, last_app_title, &cfg);
+                 last_app_title[0] = 0;
              }
              if(garlic_lifecycle_pause((unsigned)cfg.auto_backup.poll_seconds))break;
          } else {
@@ -4533,7 +4590,8 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          snprintf(err, sizeof(err), "Cloud backup is disabled in config");
          goto done;
      }
-     if (!job->all_profiles && !cloud_title_is_watched(&cfg, requested_title)) {
+     if (!job->all_profiles && !cloud_title_is_watched(&cfg, requested_title) &&
+         !(job->auto_job && job->watch_title_id[0] && cloud_title_is_watched(&cfg, job->watch_title_id))) {
          snprintf(err, sizeof(err), "Title %s is not in watch_titles", requested_title);
          goto done;
      }
@@ -4952,9 +5010,13 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              "{\"name\":\"%s\",\"dir\":%s,\"size\":%lld}",
              relpath, S_ISDIR(st.st_mode) ? "true" : "false", (long long)st.st_size);
          if (S_ISDIR(st.st_mode)) {
-             if (out && pos < (int)max - 1) out[pos] = ',';
-             pos++;
-             pos += json_list_dir(out ? out + pos : NULL, out ? max - pos : 0, base, relpath);
+             int room = out && (size_t)pos + 1 < max;
+             int children = json_list_dir(room ? out + pos + 1 : NULL,
+                                          room ? max - pos - 1 : 0, base, relpath);
+             if (children > 0) {
+                 if (room) out[pos] = ',';
+                 pos += 1 + children;
+             }
          }
      }
      closedir(d);
@@ -8204,7 +8266,11 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              unlink(tmp);
              http_json(sock,"{\"error\":\"Formatter geometry mismatch\"}"); return;
          }
-         printf("[GarlicMgr] create_pfs: formatted OK (%s)\n", is_ps4 ? "PS4" : "PS5");
+         if (!is_ps4 && !preserve_geometry && garlic_creation_record_current(tmp) < 0) {
+            unlink(tmp);
+            http_json(sock, "{\"error\":\"Cannot record fresh image geometry\"}"); return;
+        }
+        printf("[GarlicMgr] create_pfs: formatted OK (%s)\n", is_ps4 ? "PS4" : "PS5");
 
          snprintf(g_mount_point, sizeof(g_mount_point), "/data/mount_sd");
          mkdir(g_mount_point, 0777);
@@ -8231,7 +8297,24 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          g_mounted = 1;
          printf("[GarlicMgr] create_pfs: mounted at %s\n", g_mount_point);
 
-         http_json(sock, is_ps4 ? "{\"ok\":true}" : (native_allocation ? "{\"ok\":true,\"key_recovered\":true,\"native_allocation\":true}" : "{\"ok\":true,\"key_recovered\":true}"));
+         if (is_ps4) {
+            http_json(sock, "{\"ok\":true}");
+        } else {
+            chives_geometry_t created;
+            char response[768];
+            if (chives_read_image(tmp, &created) == 0) {
+                snprintf(response, sizeof(response),
+                         "{\"ok\":true,\"key_recovered\":true,\"native_allocation\":%s,"
+                         "\"block_size_bytes\":%u,\"block_count\":%llu,\"fs_ext\":%u,"
+                         "\"original_image_size_bytes\":%llu}",
+                         native_allocation ? "true" : "false", created.block_size_bytes,
+                         (unsigned long long)created.block_count, created.fs_ext,
+                         (unsigned long long)created.original_image_size_bytes);
+            } else {
+                snprintf(response, sizeof(response), "{\"ok\":true,\"key_recovered\":true}");
+            }
+            http_json(sock, response);
+        }
          return;
      }
 

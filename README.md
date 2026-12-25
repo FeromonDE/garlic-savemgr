@@ -10,13 +10,15 @@ PS5 save decrypt/encrypt/browse with embedded web UI.
 
 ## Firmware compatibility
 
-v2.0.13 is built against the upstream PS5 Payload SDK revision recorded in
-`sdk-revision.txt` (the upstream 14.23 support commit, also used in
-[amrly02's 14.23 build](https://github.com/amrly02/garlic-savemgr/releases/tag/fw-14.23)).
-The SDK retains its previous firmware support. This fork's build has not yet
-been tested on physical 14.23 hardware; it requires an already working,
-firmware-compatible payload environment. Profile-specific backup and import
-behavior is unchanged.
+v2.0.14 is built from the upstream PS5 Payload SDK revision recorded in
+`sdk-revision.txt`, including firmware 14.23, 14.40 and 14.42 support and the
+intervening kernel-copy and runtime-library fixes. Previous SDK firmware
+support is retained. Physical hardware validation on 14.40 and 14.42 is still
+required; a working, firmware-compatible payload environment is necessary.
+
+This release backports upstream v2.0.8-sdk-src fresh-save import/physical-SFO
+fixes, empty-directory file listing and shared save-title detection while
+retaining profile-separated backups, profile-safe imports and the mobile UI.
 
 ## Console profiles
 
