@@ -10,15 +10,22 @@ PS5 save decrypt/encrypt/browse with embedded web UI.
 
 ## Firmware compatibility
 
-v2.0.14 is built from the upstream PS5 Payload SDK revision recorded in
+v2.0.15 is built from the upstream PS5 Payload SDK revision recorded in
 `sdk-revision.txt`, including firmware 14.23, 14.40 and 14.42 support and the
 intervening kernel-copy and runtime-library fixes. Previous SDK firmware
 support is retained. Physical hardware validation on 14.40 and 14.42 is still
 required; a working, firmware-compatible payload environment is necessary.
 
-This release backports upstream v2.0.8-sdk-src fresh-save import/physical-SFO
-fixes, empty-directory file listing and shared save-title detection while
-retaining profile-separated backups, profile-safe imports and the mobile UI.
+This release selectively backports local save handling and auto-backup changes
+from upstream v2.0.12 while retaining profile-separated backups, profile-safe
+imports and the mobile UI. Prior v2.0.14 save handling improvements remain.
+Upstream GarlicSaves/Save DB, direct Google Drive integration and the Android
+companion are not included in this branch.
+
+The automatic backup format can be encrypted, decrypted, or both. Both
+creates independent archives in each profile folder, encrypted first.
+Existing configurations retain their previous choice. The interface offers
+16 languages; untranslated fork-specific strings fall back to English.
 
 ## Console profiles
 

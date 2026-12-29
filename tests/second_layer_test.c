@@ -127,12 +127,14 @@ static void check_protected_file(const char *path) {
     free(contents);
 }
 
-static void test_container(const char *root) {
+static void test_container(const char *root, int unchanged) {
     assert(mkdir(root, 0700) == 0);
     char path[512];
     uint8_t *metadata = malloc(METADATA_SIZE);
     assert(metadata);
     make_metadata(metadata);
+    /* The protected reference already contains the plaintext below. */
+    if (unchanged) memcpy(metadata + 32, edited_prefix, sizeof(edited_prefix));
     snprintf(path, sizeof(path), "%s/chives.dat", root);
     write_bytes(path, metadata, METADATA_SIZE);
     free(metadata);
@@ -147,6 +149,30 @@ static void test_container(const char *root) {
     char error[256] = {0};
     assert(second_layer_pack_mount(root, "PPSA38500", error, sizeof(error)) == 1);
     check_protected_file(path);
+    char sidecar[512];
+    struct stat sidecar_info;
+    snprintf(sidecar, sizeof(sidecar), "%s/chives.dat", root);
+    assert(stat(sidecar, &sidecar_info) < 0 && errno == ENOENT);
+    assert(second_layer_unpack_export(root, "PPSA38500", error, sizeof(error)) == 1);
+    assert(stat(sidecar, &sidecar_info) == 0);
+    int fd = open(path, O_RDONLY);
+    assert(fd >= 0);
+    char restored[sizeof(plaintext)];
+    assert(read(fd, restored, sizeof(restored)) == sizeof(plaintext) - 1);
+    assert(!memcmp(restored, plaintext, sizeof(plaintext) - 1));
+    assert(!close(fd));
+    assert(second_layer_pack_mount(root, "PPSA38500", error, sizeof(error)) == 1);
+    check_protected_file(path);
+    assert(stat(sidecar, &sidecar_info) < 0 && errno == ENOENT);
+    /* A stale sidecar beside an already protected file must not double-pack it. */
+    metadata = malloc(METADATA_SIZE);
+    assert(metadata);
+    make_metadata(metadata);
+    write_bytes(sidecar, metadata, METADATA_SIZE);
+    free(metadata);
+    assert(second_layer_pack_mount(root, "PPSA38500", error, sizeof(error)) == 1);
+    check_protected_file(path);
+    assert(stat(sidecar, &sidecar_info) < 0 && errno == ENOENT);
 }
 
 int main(void) {
@@ -156,10 +182,10 @@ int main(void) {
     char first[512], second[512];
     snprintf(first, sizeof(first), "%s/save0", root);
     snprintf(second, sizeof(second), "%s/save1", root);
-    test_container(first);
-    test_container(second);
+    test_container(first, 0);
+    test_container(second, 1);
     char error[256] = {0};
     assert(second_layer_pack_mount(first, "PPSA00000", error, sizeof(error)) == 0);
-    puts("GTA6 second-layer reference and multisave tests passed");
+    puts("GTA6 edited, unchanged, round-trip and legacy-sidecar tests passed");
     return 0;
 }

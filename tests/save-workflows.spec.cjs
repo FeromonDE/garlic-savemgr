@@ -2,7 +2,11 @@ const { test, expect } = require('@playwright/test');
 const fs = require('fs');
 const path = require('path');
 
-const ui = fs.readFileSync(path.join(__dirname, '..', 'src', 'ui.html'), 'utf8');
+const i18nDir = path.join(__dirname, '..', 'src', 'i18n');
+const dictionaries = fs.readdirSync(i18nDir).filter(name => name.endsWith('.js')).sort()
+  .map(name => fs.readFileSync(path.join(i18nDir, name), 'utf8')).join('\n');
+const ui = fs.readFileSync(path.join(__dirname, '..', 'src', 'ui.html'), 'utf8')
+  .replace('"__I18N_DICTIONARIES__";', () => dictionaries);
 
 function makeSfo(format, width) {
   const entries = [
@@ -898,7 +902,7 @@ test('legacy encrypted multi-save ZIP imports each raw PS5 image into selected p
   await expect(page.locator('#log')).toContainText('Import: 3 succeeded, 0 failed, 0 skipped');
 });
 
-test('decrypted automatic-backup setting defaults off and survives save', async ({ page }) => {
+test('automatic backup supports encrypted, decrypted and both formats', async ({ page }) => {
   const config = {
     enabled: false,
     provider: 'ftp',
@@ -913,19 +917,29 @@ test('decrypted automatic-backup setting defaults off and survives save', async 
       if (route.request().method() === 'POST') {
         saved = route.request().postDataJSON();
         config.auto_backup.decrypted = saved.auto_backup.decrypted;
+        config.auto_backup.both = saved.auto_backup.both;
         return json(route, { ok: true });
       }
       return json(route, { config });
     },
   });
   await page.locator('nav .tab[data-tab="settings"]').click();
-  const toggle = page.locator('#setAutoDecrypted');
+  const toggle = page.locator('#setAutoFormat');
   await expect(toggle).toBeVisible();
-  await expect(toggle).not.toBeChecked();
-  await toggle.check();
+  await expect(toggle).toHaveValue('enc');
+  await toggle.selectOption('dec');
   await page.getByRole('button', { name: 'Save Settings', exact: true }).click();
   await expect.poll(() => saved && saved.auto_backup.decrypted).toBe(true);
-  await expect(toggle).toBeChecked();
+  await expect(toggle).toHaveValue('dec');
+  await toggle.selectOption('both');
+  await page.getByRole('button', { name: 'Save Settings', exact: true }).click();
+  await expect.poll(() => saved && saved.auto_backup.both).toBe(true);
+  await expect.poll(() => saved && saved.auto_backup.decrypted).toBe(false);
+  await expect(toggle).toHaveValue('both');
+  await toggle.selectOption('enc');
+  await page.getByRole('button', { name: 'Save Settings', exact: true }).click();
+  await expect.poll(() => saved && saved.auto_backup.both).toBe(false);
+  await expect(toggle).toHaveValue('enc');
 });
 
 test('ZIP import rejects CRC corruption before any native upload', async ({page}) => {
@@ -957,4 +971,16 @@ test('ZIP import matches PS4 key by path and retains selected profile', async ({
     await importEncrypted([new File([new Uint8Array(data)], 'ps4.zip')]);
   }, Array.from(storedZip([['CUSA01234/SLOT.bin', Buffer.alloc(96)], ['CUSA01234/sdimg_SLOT', Buffer.from([1, 0])]])));
   expect(calls).toEqual(['key', '18c60ea3:1']);
+});
+
+test('Russian and German translations and all language options are available', async ({page}) => {
+  await openApp(page);
+  await page.locator('nav .tab[data-tab="settings"]').click();
+  await expect(page.locator('#setLanguage option')).toHaveCount(17);
+  await page.locator('#setLanguage').selectOption('ru');
+  await expect(page.locator('html')).toHaveAttribute('lang', 'ru');
+  expect(await page.evaluate(() => t('settings.format_both', 'fallback'))).not.toBe('fallback');
+  await page.locator('#setLanguage').selectOption('de');
+  await expect(page.locator('html')).toHaveAttribute('lang', 'de');
+  expect(await page.evaluate(() => t('settings.format_both', 'fallback'))).not.toBe('fallback');
 });

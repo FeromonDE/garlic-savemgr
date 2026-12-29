@@ -286,6 +286,7 @@
      int settle_seconds;
      int queue_for_browser_drive;
      int decrypted;
+     int both; /* encrypted first, then decrypted */
  } cloud_auto_config_t;
 
  typedef struct {
@@ -561,6 +562,7 @@
      cfg->auto_backup.settle_seconds = json_get_object_int_default(json, "auto_backup", "settle_seconds",
          json_get_int_default(json, "settle_seconds", cfg->auto_backup.settle_seconds));
      cfg->auto_backup.decrypted = json_get_object_bool_default(json, "auto_backup", "decrypted", 0);
+     cfg->auto_backup.both = json_get_object_bool_default(json, "auto_backup", "both", 0);
      cfg->auto_backup.queue_for_browser_drive = json_get_object_bool_default(json, "auto_backup", "queue_for_browser_drive",
          json_get_bool_default(json, "queue_for_browser_drive", cfg->auto_backup.queue_for_browser_drive));
      free(json);
@@ -668,6 +670,7 @@
          "    \"poll_seconds\": %d,\n"
          "    \"settle_seconds\": %d,\n"
          "    \"decrypted\": %s,\n"
+         "    \"both\": %s,\n"
          "    \"queue_for_browser_drive\": %s\n"
          "  },\n"
          "  \"backup_targets\": {\n"
@@ -707,6 +710,7 @@
          cfg->auto_backup.poll_seconds,
          cfg->auto_backup.settle_seconds,
          cfg->auto_backup.decrypted ? "true" : "false",
+         cfg->auto_backup.both ? "true" : "false",
          cfg->auto_backup.queue_for_browser_drive ? "true" : "false",
          cfg->targets.keep_last,
          cfg->targets.local.enabled ? "true" : "false", local_path,
@@ -775,6 +779,7 @@
      cfg->auto_backup.settle_seconds = json_get_object_int_default(json, "auto_backup", "settle_seconds",
          json_get_int_default(json, "settle_seconds", cfg->auto_backup.settle_seconds));
      cfg->auto_backup.decrypted = json_get_object_bool_default(json, "auto_backup", "decrypted", 0);
+     cfg->auto_backup.both = json_get_object_bool_default(json, "auto_backup", "both", 0);
      cfg->auto_backup.queue_for_browser_drive = json_get_object_bool_default(json, "auto_backup", "queue_for_browser_drive",
          json_get_bool_default(json, "queue_for_browser_drive", cfg->auto_backup.queue_for_browser_drive));
 
@@ -3002,6 +3007,78 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      return 0;
  }
 
+ void http_json(int sock, const char *json);
+
+ /* The second-layer codec only operates on a scratch copy for exports.
+  * Use the native mount's metadata even when the ZIP reads files from that copy. */
+ static int mounted_title_id(char title[16]) {
+     sfo_info_t info = {0};
+     char path[MAX_PATH_LEN];
+     snprintf(path, sizeof(path), "%s/sce_sys/param.sfo", g_mount_point);
+     int result = parse_sfo(path, &info);
+     if (result < 0 && ps5param_cached_for_mount(g_mount_point))
+         result = parse_sfo_mem(ps5param_cache_data(), ps5param_cache_size(), &info);
+     if (result == 0 && info.title_id[0])
+         snprintf(title, 16, "%s", info.title_id);
+     else if (g_mounted_idx >= 0 && g_mounted_idx < g_save_count)
+         snprintf(title, 16, "%s", g_saves[g_mounted_idx].title_id);
+     else return -1;
+     return 0;
+ }
+
+ static int pack_mounted_layer(int sock, const char *title) {
+     char error[256] = {0};
+     int packed = second_layer_pack_mount(g_mount_point, title, error, sizeof(error));
+     if (packed < 0) {
+         char escaped[512], json[768];
+         chives_escape(error, escaped, sizeof(escaped));
+         snprintf(json, sizeof(json), "{\"error\":\"%s\"}", escaped);
+         http_json(sock, json);
+         return -1;
+     }
+     if (packed > 0)
+         logprintf("[GarlicMgr] GTA6 second layer packed for %s (%d files)\n", title, packed);
+     return 0;
+ }
+
+ static int pack_encrypt_layer(int sock) {
+     char sidecar[MAX_PATH_LEN], title[16];
+     snprintf(sidecar, sizeof(sidecar), "%s/chives.dat", g_mount_point);
+     struct stat info;
+     if (stat(sidecar, &info) < 0 && errno == ENOENT) return 0;
+     if (mounted_title_id(title) < 0 || !second_layer_handles_title(title)) {
+         http_json(sock, "{\"error\":\"Cannot match chives.dat to a supported save title\"}");
+         return -1;
+     }
+     return pack_mounted_layer(sock, title);
+ }
+
+ static void clear_export_stage(char *stage) {
+     if (!stage[0]) return;
+     delete_recursive(stage);
+     rmdir(stage);
+     stage[0] = 0;
+ }
+
+ static int stage_decrypted_export(const char *title, char stage[MAX_PATH_LEN]) {
+     stage[0] = 0;
+     if (!second_layer_handles_title(title)) return 0;
+     mkdir("/data/garlic", 0700);
+     mkdir(BACKUP_TMP_DIR, 0700);
+     snprintf(stage, MAX_PATH_LEN, BACKUP_TMP_DIR "/layer-XXXXXX");
+     if (!mkdtemp(stage)) {
+         stage[0] = 0;
+         return -1;
+     }
+     char err[256] = {0};
+     if (copy_dir_recursive(g_mount_point, stage) < 0 ||
+         second_layer_unpack_export(stage, title, err, sizeof(err)) < 0) {
+         clear_export_stage(stage);
+         return -1;
+     }
+     return 0;
+ }
+
  static void zip_send(int sock, const char *base, const char *metadata, const char *root) {
      zip_entry_t *entries = malloc((MAX_ZIP_ENTRIES + 5) * sizeof(zip_entry_t));
      if (!entries) return;
@@ -3015,7 +3092,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
              snprintf(entries[i].name,sizeof(entries[i].name),"%s/%s",root,relative);
          }
      }
-     int real_sfo = ps5param_cached_for_mount(base);
+     int real_sfo = ps5param_cached_for_mount(g_mount_point);
      if (real_sfo) {
          int found = 0;
          for (int i = 0; i < count; i++) {
@@ -3873,7 +3950,8 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
              snprintf(err, err_sz, "Duplicate save name for profile");
              goto fail;
          }
-         if (copy_dir_recursive_impl(g_mount_point, save_dir, 1) < 0) {
+         if (copy_dir_recursive_impl(g_mount_point, save_dir, 1) < 0 ||
+             second_layer_unpack_export(save_dir, title_id, err, err_sz) < 0) {
              snprintf(err, err_sz, "Cannot export decrypted files for %s", g_saves[i].save_name);
              goto fail;
          }
@@ -4042,7 +4120,9 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
     return strspn(title_id + 4, "0123456789") == 5;
 }
 
-static void auto_save_title_id(const char *running, char *save_id, size_t save_sz) {
+static void auto_save_title_id(const char *app_title, char *save_id, size_t save_sz) {
+    char running[32];
+    snprintf(running, sizeof(running), "%s", app_title);
     save_id[0] = 0;
     if (strncmp(running, "PPSA", 4) == 0) {
         char path[MAX_PATH_LEN];
@@ -4235,6 +4315,14 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              }
              pthread_mutex_unlock(&g_auto_mtx);
 
+             if (last_running[0] && (!has_running || app_id != last_app_id || strcmp(last_running, running))) {
+                 char closed[32];
+                 snprintf(closed, sizeof(closed), "%s", last_running);
+                 last_running[0] = 0;
+                 last_app_id = 0;
+                 auto_on_title_closed(closed, last_app_title, &cfg);
+                 last_app_title[0] = 0;
+             }
              if (watched) {
                  if (strcmp(last_running, running) != 0 || last_app_id != app_id) {
                      pthread_mutex_lock(&g_mtx);
@@ -4248,13 +4336,6 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                      auto_set_result(running, "Watching running title %s", running);
                      logprintf("[GarlicMgr] Auto: watching %s (app 0x%x)\n", running, app_id);
                  }
-             } else if (last_running[0] && (!has_running || app_id != last_app_id)) {
-                 char closed[32];
-                 snprintf(closed, sizeof(closed), "%s", last_running);
-                 last_running[0] = 0;
-                 last_app_id = 0;
-                 auto_on_title_closed(closed, last_app_title, &cfg);
-                 last_app_title[0] = 0;
              }
              if(garlic_lifecycle_pause((unsigned)cfg.auto_backup.poll_seconds))break;
          } else {
@@ -4583,7 +4664,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      backup_profile_t *profiles = NULL;
      char *iobuf = NULL;
      int count = job->all_profiles ? 0 : 1;
-     int saved = 0, completed = 0, attempted = 0;
+     int saved = 0, completed = 0, attempted = 0, expected = 0, ordinal = 0;
 
      if (cloud_load_config(&cfg, err, sizeof(err)) < 0) goto done;
      if (!cfg.enabled) {
@@ -4625,7 +4706,11 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
 
      char stamp[32];
      cloud_timestamp(stamp, sizeof(stamp));
-     for (int p = 0; p < count; p++) {
+     int both = job->auto_job && cfg.auto_backup.both && job->is_title;
+     expected = count;
+     if (both && profiles) for (int p = 0; p < count; ++p) if (profiles[p].uid[0]) ++expected;
+     /* Preserve the restorable archives for every profile before attempting decrypted ones. */
+     for (int pass = 0; pass <= both; ++pass) for (int p = 0; p < count; p++) {
          const char *title_id = profiles && profiles[p].title_id[0] ? profiles[p].title_id : requested_title;
          const char *uid = profiles ? profiles[p].uid : (job->is_title ? job->uid : job->save.user_id);
          char manual_folder[40];
@@ -4636,7 +4721,18 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          char single_names[2][512], bin_path[MAX_PATH_LEN] = {0};
          char **names = NULL, **allocs = NULL;
          int nfiles = 0, nallocs = 0;
-         int decrypted_auto = job->auto_job && cfg.auto_backup.decrypted && job->is_title && uid[0];
+         if (pass && !uid[0]) continue;
+         int decrypted_auto = job->auto_job && job->is_title && uid[0] && (both ? pass : cfg.auto_backup.decrypted);
+         int current = ordinal++;
+         if (decrypted_auto) {
+             char running[32] = {0};
+             if (auto_get_running_title(running, sizeof(running), NULL))
+                 auto_save_title_id(running, running, sizeof(running));
+             if (garlic_lifecycle_stopping() || !strcmp(running, title_id)) {
+                 if (!err[0]) snprintf(err, sizeof(err), "%s: decrypted backup skipped (game running or shutdown)", title_id);
+                 continue;
+             }
+         }
          char stage_root[MAX_PATH_LEN] = {0};
 
          pthread_mutex_lock(&g_mtx);
@@ -4678,14 +4774,14 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          backup_archive_name(filename, sizeof(filename), stamp, title_id, uid[0] ? folder : "", suffix);
          backup_archive_name(legacy_name, sizeof(legacy_name), stamp, title_id, uid, suffix);
 
-         int progress = 10 + p * 90 / count;
-         int span = 10 + (p + 1) * 90 / count - progress;
+         int progress = 10 + current * 90 / expected;
+         int span = 10 + (current + 1) * 90 / expected - progress;
          if (files && cloud_publish_backup(&cfg, title_id, target_user, filename, legacy_name,
                                           files, nfiles, iobuf, job->auto_job, uid[0] ? folder : NULL, progress, span,
                                           &completed, &attempted, result, sizeof(result),
                                           archive_err, sizeof(archive_err)) == 0) {
              saved++;
-             if (job->all_profiles && archive_err[0] && !err[0])
+             if ((job->all_profiles || both) && archive_err[0] && !err[0])
                  snprintf(err, sizeof(err), "%s/%s: %.190s", title_id, target_user, archive_err);
          } else {
              logprintf("[GarlicMgr] Backup failed for %s/%s: %s\n", title_id, target_user, archive_err);
@@ -4699,17 +4795,17 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          }
          if (mount_failed) {
              /* Stop rather than mount a later profile into an uncertain native mount. */
-             break;
+             goto done;
          }
      }
 
  done:
      free(profiles);
      free(iobuf);
-     if (count > 1 || (job->all_profiles && count > 0))
+     if (expected > 1 || (job->all_profiles && expected > 0))
          snprintf(result, sizeof(result), "%d/%d archives saved, %d/%d targets complete",
-                  saved, count, completed, attempted);
-     if (saved > 0 && saved == count && (!job->all_profiles || completed == attempted)) {
+                  saved, expected, completed, attempted);
+     if (saved > 0 && saved == expected && (!(job->all_profiles || (job->auto_job && cfg.auto_backup.both)) || completed == attempted)) {
          logprintf("[GarlicMgr] Cloud upload complete: %s\n", result);
          notify("Garlic SaveMgr: backup %d/%d done", completed, attempted);
          cloud_set_done(1, NULL, result);
@@ -6977,8 +7073,14 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              snprintf(suffix, sizeof(suffix), "%.127s_dec", g_mounted_save);
              backup_archive_name(zip_name, sizeof(zip_name), NULL, g_mounted_title, folder, suffix);
          }
+         char title[16] = {0}, stage[MAX_PATH_LEN] = {0};
+         if (image[0] && mounted_title_id(title) == 0 && stage_decrypted_export(title, stage) < 0) {
+             http_json(sock, "{\"error\":\"Cannot prepare decrypted export\"}");
+             return;
+         }
          send_profile_zip_headers(sock, zip_name, g_mounted_uid);
-         zip_send(sock, g_mount_point, export_metadata, g_encrypted_name);
+         zip_send(sock, stage[0] ? stage : g_mount_point, export_metadata, g_encrypted_name);
+         clear_export_stage(stage);
          return;
      }
 
@@ -7019,6 +7121,9 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
 
          /* Copy decrypted files from mount point to USB */
          int cpret = copy_dir_recursive(g_mount_point, save_dir);
+         char layer_err[256];
+         if (cpret == 0 && second_layer_unpack_export(save_dir, s->title_id, layer_err, sizeof(layer_err)) < 0)
+             cpret = -1;
          if (cpret == 0) cpret = chives_write_export(g_local_copy[0] ? g_local_copy : g_mounted_path,
                                                     g_mount_point,save_dir);
 
@@ -7713,6 +7818,11 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              }
          }
 
+         if (pack_encrypt_layer(sock) < 0) {
+             if (unmount_save() == 0) unlink(tmp);
+             return;
+         }
+
          /* Optional: patch account ID in param.sfo */
          char *ap = strstr(url, "aid=");
          if (ap) {
@@ -8379,6 +8489,8 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              if (parse_sfo(sfo_chk, &sfo_tmp) == 0)
                 g_enc_ps4 = sfo_is_ps4(&sfo_tmp, g_enc_ps4);
          }
+
+         if (!g_enc_ps4 && pack_encrypt_layer(sock) < 0) return;
 
          /* Apply the reviewed target only when ownership needs a change. */
          if (resign_account) {
@@ -9239,6 +9351,10 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          }
          sync();
          printf("[GarlicMgr] import_usb: copied files into PFS\n");
+         if (!is_ps4 && pack_mounted_layer(sock, sfo.title_id) < 0) {
+             if (unmount_save() == 0) unlink(tmp);
+             return;
+         }
 
          /* Resign param.sfo */
          uint64_t local_aid = 0;
@@ -9539,22 +9655,8 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                 sfo.title_id, sfo.dir_name, sfo.main_title, (unsigned long long)sfo.blocks,
                 sfo.format, g_enc_ps4 ? "(PS4)" : "(PS5)");
 
-         if (!g_enc_ps4 && g_image_fresh &&
-             strcmp(g_mounted_path, "/data/save_files/_tmp_enc") == 0) {
-             char layer_err[256] = {0};
-             int packed = second_layer_pack_mount(g_mount_point, sfo.title_id,
-                                                  layer_err, sizeof(layer_err));
-             if (packed < 0) {
-                 char escaped[512], json[768];
-                 chives_escape(layer_err, escaped, sizeof(escaped));
-                 snprintf(json, sizeof(json), "{\"error\":\"%s\"}", escaped);
-                 http_json(sock, json);
-                 return;
-             }
-             if (packed > 0)
-                 logprintf("[GarlicMgr] GTA6 second layer packed for %s (%d files)\n",
-                           sfo.title_id, packed);
-         }
+         if (!g_enc_ps4 && g_image_fresh && strcmp(g_mounted_path, "/data/save_files/_tmp_enc") == 0 &&
+             pack_mounted_layer(sock, sfo.title_id) < 0) return;
 
          /* Read local account_id from registry */
          uint64_t local_aid = 0;
@@ -9955,11 +10057,26 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              total++;
              }
 
+             char stage[MAX_PATH_LEN];
+             if (stage_decrypted_export(tid, stage) < 0) {
+                 unmount_save();
+                 for (int j=0;j<total;j++) free(all_entries[j].data);
+                 free(all_entries); free(indices);
+                 http_json(sock,"{\"error\":\"Cannot prepare GTA6 decrypted title export\"}"); return;
+             }
+             const char *export_root = stage[0] ? stage : g_mount_point;
              /* Collect file list from mounted save */
              zip_entry_t *tmp_entries = malloc(MAX_ZIP_ENTRIES * sizeof(zip_entry_t));
+             if (!tmp_entries) {
+                 clear_export_stage(stage); unmount_save();
+                 for (int j=0;j<total;j++) free(all_entries[j].data);
+                 free(all_entries); free(indices);
+                 http_json(sock, "{\"error\":\"Out of memory\"}"); return;
+             }
              int tmp_count = 0;
-             collect_files(g_mount_point, "", tmp_entries, &tmp_count);
+             collect_files(export_root, "", tmp_entries, &tmp_count);
              if (tmp_count > MAX_ZIP_ENTRIES - game_total) {
+                 clear_export_stage(stage);
                  free(tmp_entries); unmount_save();
                  for (int j=0;j<total;j++) free(all_entries[j].data);
                  free(all_entries); free(indices);
@@ -9976,7 +10093,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                  de->data = NULL;
 
                  char fullpath[MAX_PATH_LEN];
-                 snprintf(fullpath, sizeof(fullpath), "%s/%s", g_mount_point, tmp_entries[f].name);
+                 snprintf(fullpath, sizeof(fullpath), "%s/%s", export_root, tmp_entries[f].name);
                  if (de->size > 0) {
                      int fd = open(fullpath, O_RDONLY);
                      if (fd >= 0) {
@@ -10077,6 +10194,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                  de->crc = de->data ? calc_crc(de->data, de->size) : 0;
                  total++;
              }
+             clear_export_stage(stage);
              free(tmp_entries);
              unmount_save();
          }
@@ -10275,6 +10393,9 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              char save_dir[MAX_PATH_LEN];
              snprintf(save_dir, sizeof(save_dir), "%s/%s", title_dir, g_saves[i].save_name);
              int cpret = copy_dir_recursive(g_mount_point, save_dir);
+             char layer_err[256];
+             if (cpret == 0 && second_layer_unpack_export(save_dir, tid, layer_err, sizeof(layer_err)) < 0)
+                 cpret = -1;
              if (cpret == 0) cpret = chives_write_export(g_local_copy[0] ? g_local_copy : g_mounted_path,
                                                         g_mount_point,save_dir);
              unmount_save();

@@ -194,5 +194,9 @@ window.GARLIC_I18N['zh-CN'] = {
     'auto.status_failed': '自动备份状态获取失败：{error}',
     'auto.queue_failed': '队列状态获取失败：{error}',
     'confirm.kill': '确定关闭 GarlicMgr？',
-    'shutdown.thanks': '感谢使用 Garlic SaveMgr！'
+    'shutdown.thanks': '感谢使用 Garlic SaveMgr！',
+    'settings.auto_format': '自动备份格式',
+    'settings.format_encrypted': '加密，可恢复（_enc.zip）',
+    'settings.format_decrypted': '解密文件（_dec.zip）',
+    'settings.format_both': '两者都保存（两个 ZIP）',
 };
