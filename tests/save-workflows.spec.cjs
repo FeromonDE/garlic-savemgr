@@ -240,7 +240,7 @@ for (const legacy of [false, true]) {
     await openEncrypt(page);
     const chooser = page.waitForEvent('filechooser');
     await page.getByRole('button', { name: 'Browse ZIP', exact: true }).click();
-    await (await chooser).setFiles({ name: 'ff.zip', mimeType: 'application/zip', buffer: Buffer.from('zip') });
+    await (await chooser).setFiles({ name: 'ff.zip', mimeType: 'application/zip', buffer: storedZip([['ff/sce_sys/param.sfo', makeSfo(0x0004,8)], ['ff/chives.json', Buffer.from(JSON.stringify(oldChives))]]) });
     await expect(page.locator('#encryptSelection')).toContainText('1 ZIP archive(s): ff.zip');
     const downloaded = page.waitForEvent('download');
     await page.locator('#encryptSelection').getByRole('button', { name: 'Encrypt', exact: true }).click();
@@ -983,4 +983,114 @@ test('Russian and German translations and all language options are available', a
   await page.locator('#setLanguage').selectOption('de');
   await expect(page.locator('html')).toHaveAttribute('lang', 'de');
   expect(await page.evaluate(() => t('settings.format_both', 'fallback'))).not.toBe('fallback');
+});
+
+test('local region confirmation preserves sidecar fields and original input', async ({page}) => {
+  await openApp(page);
+  await page.evaluate(() => {
+    const original = {schema_version:1,platform:'PS5',title_id:'PPSA11111',encrypted_name:'slotA',pfs:{custom:42},extra:'preserved'};
+    const f = new File([JSON.stringify(original)],'chives.json'); f._path='slot/chives.json';
+    window.regionResult = readChives([f],'PPSA25642',false,true).then(async r=>({info:r.info,original:JSON.parse(await f.text()),corrected:JSON.parse(await r.corrected.text())}));
+  });
+  await expect(page.locator('#confirmModal')).toContainText('PPSA11111');
+  await expect(page.locator('#confirmModal')).toContainText('PPSA25642');
+  const download=page.waitForEvent('download');
+  await page.getByText('Download corrected chives.json',{exact:true}).click();
+  expect((await download).suggestedFilename()).toBe('chives.json');
+  await page.locator('#cmYes').click();
+  const result=await page.evaluate(()=>window.regionResult);
+  expect(result.original.title_id).toBe('PPSA11111');
+  expect(result.info).toEqual({...result.original,title_id:'PPSA25642'});
+  expect(result.corrected).toEqual(result.info);
+});
+test('region mismatch cancellation rejects without upload', async ({page}) => {
+  await openApp(page);
+  await page.evaluate(() => {
+    const f=new File([JSON.stringify({schema_version:1,platform:'PS5',title_id:'PPSA11111'})],'chives.json');
+    f._path='slot/chives.json';
+    window.regionResult=readChives([f],'PPSA25642',false,true).then(()=>false,e=>e.message);
+  });
+  await page.locator('#cmNo').click();
+  expect(await page.evaluate(()=>window.regionResult)).toContain('does not match');
+});
+test('matching region skips prompt and online validation remains strict', async ({page}) => {
+  await openApp(page);
+  const result=await page.evaluate(async () => {
+    const f=new File([JSON.stringify({schema_version:1,platform:'PS5',title_id:'PPSA11111'})],'chives.json');
+    f._path='slot/chives.json';
+    const match=await readChives([f],'PPSA11111',false,true);
+    const strict=await readChives([f],'PPSA25642',false,false).then(()=>false,e=>e.message);
+    return {match:match.info.title_id,corrected:!!match.corrected,strict};
+  });
+  expect(result).toEqual({match:'PPSA11111',corrected:false,strict:'chives.json title_id does not match param.sfo'});
+  await expect(page.locator('#confirmModal')).toHaveCount(0);
+});
+test('local ZIP region repair replaces metadata only in the corrected archive', async ({page}) => {
+  await openApp(page);
+  const original={...oldChives,title_id:'PPSA11111',extra:'test'};
+  const archive=storedZip([['slot/sce_sys/param.sfo',makeSfo(0x0004,8)],['chives.json',Buffer.from(JSON.stringify(original))],['slot/save.bin',Buffer.from([1,2,3])]]);
+  await page.evaluate(bytes=>{
+    const f=new File([new Uint8Array(bytes)],'slot.zip');
+    window.regionResult=prepareEncryptArchives([f]).then(async result=>{
+      const unpacked=await extractOnlineZip(result[0].imgFile,true);
+      const old=await extractOnlineZip(f,true);
+      return {newSide:JSON.parse(await unpacked.find(f=>f.name==='chives.json').text()),oldSide:JSON.parse(await old.find(f=>f.name==='chives.json').text()),payload:Array.from(new Uint8Array(await unpacked.find(f=>f.name==='save.bin').arrayBuffer()))};
+    });
+  },Array.from(archive));
+  await page.locator('#cmYes').click();
+  const result=await page.evaluate(()=>window.regionResult);
+  expect(result.oldSide).toEqual(original);
+  expect(result.newSide).toEqual({...original,title_id:'PPSA25642'});
+  expect(result.payload).toEqual([1,2,3]);
+});
+test('multi-slot archives keep separate metadata for each slot', async ({page})=>{
+  await openApp(page);
+  const archive=storedZip(['a','b'].flatMap(slot=>[[slot+'/sce_sys/param.sfo',makeSfo(0x0004,8)],[slot+'/chives.json',Buffer.from(JSON.stringify({...oldChives,title_id:'PPSA11111',encrypted_name:slot}))]]));
+  await page.evaluate(bytes=>{
+    window.regionResult=prepareEncryptArchives([new File([new Uint8Array(bytes)],'multi.zip')]).then(async saves=>{
+      const results=[];
+      for(const save of saves) {
+        const r=await readChives(save.files,'PPSA25642',false,true);
+        results.push(r.info);
+      }
+      return results;
+    });
+  },Array.from(archive));
+  await page.locator('#cmYes').click();
+  await page.locator('#cmYes').click();
+  const infos=await page.evaluate(()=>window.regionResult);
+  expect(infos.map(x=>[x.title_id,x.encrypted_name])).toEqual([['PPSA25642','a'],['PPSA25642','b']]);
+});
+
+test('search filters within selected profile and bulk selection without reducing Dump All', async ({page})=>{
+  const saves=[
+    {uid:'18c60ea3',title_id:'PPSA11111',title_name:'Forest game',save_name:'Slot1',type:'ps5'},
+    {uid:'18c60ea3',title_id:'PPSA22222',title_name:'Space game',save_name:'Slot2',type:'ps5'},
+    {uid:'00000002',title_id:'PPSA33333',title_name:'Forest other',save_name:'Slot3',type:'ps5'},
+  ];
+  await openApp(page,{'/api/saves':route=>json(route,{saves})});
+  await expect(page.locator('#svs')).toContainText('Forest game');
+  await page.locator('#saveSearch').fill('PPSA22222');
+  await expect(page.locator('#svs')).toContainText('Space game');
+  await expect(page.locator('#svs')).not.toContainText('Forest game');
+  await page.locator('#bulkSelectAll').check();
+  expect(await page.evaluate(()=>[visibleBulkTitles(),visibleBulkTitles(true)])).toEqual([['PPSA22222'],['PPSA11111','PPSA22222']]);
+  await page.locator('#saveSearch').fill('Forest');
+  await expect(page.locator('#svs')).toContainText('Forest game');
+  await expect(page.locator('#svs')).not.toContainText('Forest other');
+  await expect(page.locator('#bulkSelectAll')).not.toBeChecked();
+});
+test('mounted folder upload preserves relative file paths', async ({page})=>{
+  const names=[];
+  await openApp(page,{
+    '/api/file_exists':route=>json(route,{exists:false}),
+    '/api/upload_file':(route,url)=>{names.push(url.searchParams.get('name'));return json(route,{ok:true});},
+    '/api/files':route=>json(route,{files:[]}),
+  });
+  await page.evaluate(async()=>{
+    tab='browse';mt=true;
+    const f=new File(['a'],'file.bin'); f._path='folder/sub/file.bin';
+    await handleBrw([f]);
+  });
+  expect(names).toEqual(['folder/sub/file.bin']);
 });

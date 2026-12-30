@@ -199,4 +199,8 @@ window.GARLIC_I18N['zh-CN'] = {
     'settings.format_encrypted': '加密，可恢复（_enc.zip）',
     'settings.format_decrypted': '解密文件（_dec.zip）',
     'settings.format_both': '两者都保存（两个 ZIP）',
+    'confirm.download_chives': '下载已修正的 chives.json',
+    'confirm.region_title': '您更改了地区吗？是否将 chives.json 副本中的游戏 ID 从 {old} 更新为 {new}，使其与 param.sfo 一致？',
+    'common.upload_folder': '上传文件夹',
+    'saves.search': '游戏、ID 或存档槽',
 };

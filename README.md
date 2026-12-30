@@ -10,15 +10,20 @@ PS5 save decrypt/encrypt/browse with embedded web UI.
 
 ## Firmware compatibility
 
-v2.0.15 is built from the upstream PS5 Payload SDK revision recorded in
+v2.0.16 is built from the upstream PS5 Payload SDK revision recorded in
 `sdk-revision.txt`, including firmware 14.23, 14.40 and 14.42 support and the
 intervening kernel-copy and runtime-library fixes. Previous SDK firmware
 support is retained. Physical hardware validation on 14.40 and 14.42 is still
 required; a working, firmware-compatible payload environment is necessary.
 
-This release selectively backports local save handling and auto-backup changes
-from upstream v2.0.12 while retaining profile-separated backups, profile-safe
-imports and the mobile UI. Prior v2.0.14 save handling improvements remain.
+This release selectively backports local save handling from upstream v2.0.13–v2.0.16
+while retaining profile-separated backups, profile-safe imports, dual-format
+automatic backup, per-profile retention and the mobile UI. It adds safe
+repeat USB file copying, valid JSON file listings, ZIP descriptor consistency,
+save search and directory uploads, and confirmation-based correction of
+mismatched local PS5 title IDs in a copy of chives.json. Original archives
+remain unchanged; online imports still reject mismatched metadata.
+Full upstream UI redesign and newer online/cloud integrations are not merged.
 Upstream GarlicSaves/Save DB, direct Google Drive integration and the Android
 companion are not included in this branch.
 

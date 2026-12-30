@@ -141,6 +141,12 @@
 
     /* ── Save list ───────────────────────────────────── */
     .svs { flex: 1; overflow-y: auto }
+    .save-search { padding:6px 10px; flex-shrink:0 }
+    .save-search input { width:100%; min-width:0; background:var(--bg); color:var(--tx); border:1px solid var(--bd); border-radius:8px; padding:8px; font-size:16px }
+    @media (max-height:450px) {
+      .save-search { padding:2px 10px }
+      .save-search input { padding:3px 8px }
+    }
 
     .sv {
       padding: 10px 14px; border-bottom: 1px solid rgba(26,26,53,.5);
@@ -710,6 +716,7 @@
       <button class="bulk-btn" data-i18n="bulk.all_profiles" onclick="openProfileBackupDialog()" id="bulkAllProfiles">Back Up All Profiles</button>
       <button class="bulk-btn" style="background:rgba(255,160,0,.25);color:#fa0" onclick="showDumpAllUsbModal()" id="bulkDumpAll">Dump All USB</button>
     </div>
+    <div class="save-search"><input id="saveSearch" type="search" aria-label="Search saves" placeholder="Game, ID or slot" oninput="bulkSel.clear();renderL()"></div>
     <div class="svs" id="svs"><div class="empty" data-i18n="common.loading">Loading...</div></div>
   </div>
   <div class="right">
@@ -812,6 +819,7 @@ function t(key, fallback, vars) {
 function applyLanguage() {
   document.documentElement.lang = lang;
   document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
+  $('saveSearch').placeholder = t('saves.search','Game, ID or slot');
   document.querySelectorAll('[data-i18n]').forEach(el => {
     if (!el.dataset.i18nEn) el.dataset.i18nEn = el.textContent;
     el.textContent = t(el.dataset.i18n, el.dataset.i18nEn);
@@ -1307,11 +1315,15 @@ function bulkTitleCheckbox(titleId, anyUsb) {
     + esc(t('bulk.select_title', 'Select {title} for backup', { title: titleId })) + '" onchange="toggleBulkTitle(\'' + tid + '\')"' + on + '></label>';
 }
 
-function visibleBulkTitles() {
+function saveSearchMatches(s) {
+  const q = $('saveSearch').value.trim().toLocaleLowerCase();
+  return !q || [s.title_id,s.title_name,s.save_name].some(v=>String(v||'').toLocaleLowerCase().includes(q));
+}
+function visibleBulkTitles(all = false) {
   const ptype = platform === 'ps4' ? 'ps4' : 'ps5';
   const ids = new Set();
   S.forEach(s => {
-    if (s.type === ptype && !s.usb && s.uid === curUid) ids.add(s.title_id);
+    if (s.type === ptype && !s.usb && s.uid === curUid && (all || saveSearchMatches(s))) ids.add(s.title_id);
   });
   return [...ids].sort();
 }
@@ -1347,7 +1359,7 @@ function updateBulkBar() {
     if (b) b.disabled = dis;
   });
   const da = $('bulkDumpAll');
-  if (da) da.disabled = bsy || bulkRunning || vis.length === 0;
+  if (da) da.disabled = bsy || bulkRunning || visibleBulkTitles(true).length === 0;
   $('bulkAllProfiles').disabled = bsy || bulkRunning;
 }
 
@@ -1391,7 +1403,9 @@ function renderGroup(g, h) {
 
 function renderL() {
   const ptype = platform === 'ps4' ? 'ps4' : 'ps5';
-  const filtered = S.map((s, i) => ({s, i})).filter(x => x.s.type === ptype && saveVisibleForProfile(x.s, curUid));
+  const eligible = S.map((s, i) => ({s, i})).filter(x => x.s.type === ptype && saveVisibleForProfile(x.s, curUid));
+  const matched = new Set(eligible.filter(x=>saveSearchMatches(x.s)).map(x=>(x.s.usb?'usb:':'sys:')+x.s.title_id));
+  const filtered = eligible.filter(x=>matched.has((x.s.usb?'usb:':'sys:')+x.s.title_id));
   if (!filtered.length) {
     $('svs').innerHTML = '<div class="empty">' + esc(t('saves.none', 'No {platform} saves found', {platform: ptype.toUpperCase()})) + '</div>';
     updateBulkBar();
@@ -2184,6 +2198,7 @@ function renderTB() {
           + '<div onclick="closeOpts();cloudBackupSave(si)">' + t('toolbar.cloud_backup', 'Cloud Backup') + '</div>'
           + '<div onclick="closeOpts();dumpUsb()">' + t('toolbar.dump_usb', 'Dump to USB') + '</div>'
           + '<div onclick="closeOpts();ctxUpload()">' + t('common.upload_file', 'Upload File') + '</div>'
+          + '<div onclick="closeOpts();ctxUpload(true)">' + t('common.upload_folder', 'Upload Folder') + '</div>'
           + '<div class="ctx-del" onclick="closeOpts();um()">' + t('common.unmount', 'Unmount') + '</div>')
       + '</div></div>';
   }
@@ -2644,8 +2659,9 @@ async function startEncryptSelection() {
   encryptPendingSelection = null;
   /* One reviewed target is captured for the entire batch. */
   if (selection.zipFiles)
-    return runSaveBatch(selection.zipFiles, 'Encrypt', save => encZipDropOne(save, target),
-      async files => files.map(imgFile => ({imgFile})));
+    return runSaveBatch(selection.zipFiles, 'Encrypt', save => save.files
+      ? encDropOne(save.files, save.folderName, target) : encZipDropOne(save, target),
+      prepareEncryptArchives);
   return runFolderSaves(selection.files, selection.folderName, selection.entries, 'Encrypt',
     (all, name) => encDropOne(all, name, target));
 }
@@ -2732,18 +2748,8 @@ function saveRelativePath(file) {
   return parts.length > 1 ? parts.slice(1).join('/') : parts[0];
 }
 
-/* Source geometry is metadata, never a game file. PS5IMAGE supplies exact
- * fs_ext for older exports which predate this chives.json field. */
-async function preparePfsFiles(files, titleId, isPS4, sfoGeometry) {
+async function readChives(files, titleId, isPS4, local = false) {
   const name = f => saveRelativePath(f).toLowerCase();
-  /* An explicit zero is a legacy non-CoW layout, not missing metadata.
-   * Only the known native shape is accepted here; final SFO consistency is
-   * checked by the backend after the actual save files have been uploaded. */
-  const supportedLegacyGeometry = (pfs, size) => pfs.version === 2
-    && pfs.block_size_bytes === 65536 && Number.isInteger(pfs.block_count)
-    && pfs.block_count >= 2 && pfs.block_count <= 1048576
-    && pfs.mode_raw === 13 && pfs.backup_header_count === 1
-    && Number.isSafeInteger(size) && size === pfs.block_count * pfs.block_size_bytes;
   const sidecars = files.filter(f => name(f) === 'chives.json');
   if (sidecars.length > 1) throw new Error('Save folder contains more than one chives.json');
   let info = null;
@@ -2755,9 +2761,36 @@ async function preparePfsFiles(files, titleId, isPS4, sfoGeometry) {
     catch (_) { throw new Error('Invalid chives.json'); }
     if (!info || Array.isArray(info) || info.schema_version !== 1 || info.platform !== 'PS5')
       throw new Error('chives.json schema or platform does not match this save');
-    if (info.title_id && info.title_id !== titleId)
-      throw new Error('chives.json title_id does not match param.sfo');
+    if (info.title_id && info.title_id !== titleId) {
+      const mismatch = () => new Error('chives.json title_id does not match param.sfo');
+      if (!local || !/^PPSA\d{5}$/.test(titleId) || typeof info.title_id !== 'string' || !/^PPSA\d{5}$/.test(info.title_id))
+        throw mismatch();
+      const message = t('confirm.region_title',
+        'Did you change the region? Update the title ID in the copy of chives.json from {old} to {new} to match param.sfo?',
+        {old: info.title_id, new: titleId});
+      info.title_id = titleId;
+      const corrected = new File([JSON.stringify(info)], 'chives.json', {type:'application/json'});
+      if (!await showConfirmModal(esc(message), null, null, corrected)) throw mismatch();
+      return {info, sidecar: sidecars[0], corrected};
+    }
   }
+  return {info, sidecar: sidecars[0]};
+}
+
+/* Source geometry is metadata, never a game file. PS5IMAGE supplies exact
+ * fs_ext for older exports which predate this chives.json field. */
+async function preparePfsFiles(files, titleId, isPS4, sfoGeometry, local = false) {
+  const name = f => saveRelativePath(f).toLowerCase();
+  /* An explicit zero is a legacy non-CoW layout, not missing metadata.
+   * Only the known native shape is accepted here; final SFO consistency is
+   * checked by the backend after the actual save files have been uploaded. */
+  const supportedLegacyGeometry = (pfs, size) => pfs.version === 2
+    && pfs.block_size_bytes === 65536 && Number.isInteger(pfs.block_count)
+    && pfs.block_count >= 2 && pfs.block_count <= 1048576
+    && pfs.mode_raw === 13 && pfs.backup_header_count === 1
+    && Number.isSafeInteger(size) && size === pfs.block_count * pfs.block_size_bytes;
+  const {info: source, sidecar} = await readChives(files, titleId, isPS4, local);
+  let info = source;
   const encryptedName = info && info.encrypted_name !== undefined ? info.encrypted_name : '';
   if (typeof encryptedName !== 'string' || encryptedName.length > 255 ||
       (encryptedName && (!/^[^/\\:\x00-\x1f]+$/.test(encryptedName) || encryptedName === '.' || encryptedName === '..')))
@@ -2799,9 +2832,9 @@ async function preparePfsFiles(files, titleId, isPS4, sfoGeometry) {
         .every(k => info.pfs[k] === pfs[k])
       && info.original_image_size_bytes === blockCount * 65536;
     if (!matches) {
-      info = {schema_version:1, platform:'PS5', title_id:titleId,
-        original_image_size_bytes:blockCount * 65536, pfs,
-        sfo:{savedata_blocks:sfoGeometry.savedataBlocks, system_blocks:sfoGeometry.systemBlocks}};
+      info = {...info, schema_version:1, platform:'PS5', title_id:titleId,
+        original_image_size_bytes:blockCount * 65536, pfs:{...(info?.pfs || {}), ...pfs},
+        sfo:{...(info?.sfo || {}), savedata_blocks:sfoGeometry.savedataBlocks, system_blocks:sfoGeometry.systemBlocks}};
       log('Recovered PFS geometry from param.sfo', 'ok');
     }
   }
@@ -2813,7 +2846,7 @@ async function preparePfsFiles(files, titleId, isPS4, sfoGeometry) {
     throw new Error('Explicit fs_ext=0 requires supported legacy geometry (version 2, 64 KiB blocks, mode 13, one backup header, full image size)');
   const reserved = new Set(['chives.json', 'ps5image', 'ps5key', 'ps5param', 'ps5param_size']);
   if (info && encryptedName) info.encrypted_name = encryptedName;
-  return {files: files.filter(f => isPS4 ? !sidecars.includes(f) : !reserved.has(name(f))),
+  return {files: files.filter(f => isPS4 ? f !== sidecar : !reserved.has(name(f))),
     metadata: info === null ? null : JSON.stringify(info), encryptedName};
 }
 
@@ -2828,6 +2861,54 @@ async function createPfsForFiles(totalSize, isPS4, metadata) {
   if (d.key_recovered) log('Generated PS5 image key recovered for mounting', 'ok');
   if (d.native_allocation) log('Native PS5 backing-file allocation enabled (flags 0x80)', 'ok');
   return d;
+}
+
+async function storedZipCopy(entries) {
+  const parts = [], directory = [];
+  let at = 0, cd = 0;
+  for (const [path, blob] of entries) {
+    const name = new TextEncoder().encode(path), z = blob.size;
+    if (name.length > 65535 || at + 30 + name.length + z > 0xffffffff) throw new Error('ZIP exceeds classic size limit');
+    let crc = 0xffffffff;
+    for (let offset=0; offset<z; offset+=1024*1024)
+      crc = updateZipCRC(crc, new Uint8Array(await blob.slice(offset, offset+1024*1024).arrayBuffer()));
+    crc = (crc ^ 0xffffffff) >>> 0;
+    const h = new DataView(new ArrayBuffer(30)), c = new DataView(new ArrayBuffer(46));
+    h.setUint32(0,0x04034b50,true); h.setUint16(4,20,true); h.setUint16(6,0x800,true);
+    h.setUint32(14,crc,true); h.setUint32(18,z,true); h.setUint32(22,z,true); h.setUint16(26,name.length,true);
+    c.setUint32(0,0x02014b50,true); c.setUint16(4,20,true); c.setUint16(6,20,true); c.setUint16(8,0x800,true);
+    c.setUint32(16,crc,true); c.setUint32(20,z,true); c.setUint32(24,z,true); c.setUint16(28,name.length,true); c.setUint32(42,at,true);
+    parts.push(h.buffer,name,blob); directory.push(c.buffer,name);
+    at += 30+name.length+z; cd += 46+name.length;
+  }
+  if (entries.length>65535 || at+cd+22>0xffffffff) throw new Error('ZIP exceeds classic size limit');
+  const end=new DataView(new ArrayBuffer(22));
+  end.setUint32(0,0x06054b50,true); end.setUint16(8,entries.length,true); end.setUint16(10,entries.length,true);
+  end.setUint32(12,cd,true); end.setUint32(16,at,true);
+  return new Blob([...parts,...directory,end.buffer], {type:'application/zip'});
+}
+async function prepareEncryptArchives(archives) {
+  const saves = [];
+  for (const archive of archives) {
+    // Keep source archive immutable; only create a replacement on confirmation.
+    const all = await extractOnlineZip(archive, true);
+    const originalNames = new Map(all.map(f => [f,f._path]));
+    const groups = groupOnlineSaves(all, true);
+    if (groups.length !== 1) {
+      for (let i=0;i<groups.length;i++) {
+        const name = archive.name.replace(/\.zip$/i,'')+'_'+(i+1);
+        saves.push({imgFile:{name},files:groups[i],folderName:name});
+      }
+      continue;
+    }
+    const {titleId,isPS4} = await detectEncryptPlatform(groups[0]);
+    const {sidecar,corrected} = await readChives(groups[0],titleId,isPS4,true);
+    const imgFile = corrected
+      ? new File([await storedZipCopy(all.map(f=>[originalNames.get(f), f===sidecar?corrected:f]))], archive.name, {type:'application/zip'})
+      : archive;
+    saves.push({imgFile});
+  }
+  return saves;
 }
 
 async function encZipDropOne(save, aidv) {
@@ -2853,7 +2934,7 @@ async function encZipDropOne(save, aidv) {
 
 async function encDropOne(files, folderName, aidv) {
   const {titleId, isPS4, savedataBlocks, systemBlocks} = await detectEncryptPlatform(files);
-  const prepared = await preparePfsFiles(files, titleId, isPS4, {savedataBlocks, systemBlocks});
+  const prepared = await preparePfsFiles(files, titleId, isPS4, {savedataBlocks, systemBlocks}, true);
   files = prepared.files;
   log('Detected ' + (isPS4 ? 'PS4' : 'PS5') + ' save: ' + titleId, 'ok');
   /* Calculate total size for PFS image sizing */
@@ -3204,13 +3285,25 @@ async function extractOnlineZip(blob, localArchive = false) {
   return files;
 }
 
-function groupOnlineSaves(files) {
+function groupOnlineSaves(files, localArchive = false) {
   const roots = files.filter(f => /(^|\/)sce_sys\/param\.sfo$/i.test(f._path))
     .map(f => f._path.slice(0, -'sce_sys/param.sfo'.length));
   if (!roots.length) throw new Error('Archive does not contain a decrypted save (sce_sys/param.sfo)');
   if (roots.some((root, i) => roots.some((other, j) => i !== j && root.startsWith(other))))
     throw new Error('Archive contains overlapping save folders');
   const groups = roots.map(root => ({root, files: files.filter(f => f._path.startsWith(root))}));
+  if (localArchive && roots.every(Boolean)) {
+    const external = files.filter(f => /^(?:chives\.json|PS5PARAM|PS5PARAM_SIZE|PS5KEY|PS5IMAGE)$/i.test(f._path));
+    if (external.length && groups.length !== 1) throw new Error('Ambiguous shared metadata in multi-save archive');
+    if (external.length) {
+      for (const f of external) {
+        if (groups[0].files.some(g => g._path.slice(groups[0].root.length).toLowerCase() === f._path.toLowerCase()))
+          throw new Error('Duplicate save metadata');
+        f._path = groups[0].root + f._path;
+        groups[0].files.push(f);
+      }
+    }
+  }
   return groups.map(({root, files}) => files.map(f => {
     f._path = 'online-save/' + f._path.slice(root.length);
     return f;
@@ -3276,10 +3369,10 @@ async function onlineSaveAction(id, index, install) {
 
 /* ── Import drop ───────────────────────────────────── */
 async function importDrop(files, folderName, entries) {
-  return runFolderSaves(files, folderName, entries, 'Import', importDropOne);
+  return runFolderSaves(files, folderName, entries, 'Import', (all, name) => importDropOne(all, name, false, true));
 }
 
-async function importDropOne(files, folderName, isPS4 = false) {
+async function importDropOne(files, folderName, isPS4 = false, local = false) {
   /* Check for sce_sys/param.sfo in the dropped files */
   let hasSfo = false;
   for (const f of files) {
@@ -3292,8 +3385,7 @@ async function importDropOne(files, folderName, isPS4 = false) {
 
   const platform = await detectEncryptPlatform(files);
   isPS4 = platform.isPS4;
-  const prepared = await preparePfsFiles(files, platform.titleId, isPS4,
-    {savedataBlocks: platform.savedataBlocks, systemBlocks: platform.systemBlocks});
+  const prepared = await preparePfsFiles(files, platform.titleId, isPS4, platform, local);
   files = prepared.files;
 
   /* Calculate total size */
@@ -3421,7 +3513,7 @@ async function prepareImportSaves(files) {
   for (const archive of archives) {
     const extracted = await extractOnlineZip(archive, true);
     if (extracted.some(file => /(^|\/)sce_sys\/param\.sfo$/i.test(file._path))) {
-      const groups = groupOnlineSaves(extracted);
+      const groups = groupOnlineSaves(extracted, true);
       for (let i = 0; i < groups.length; i++) {
         saves.push({
           imgFile: {name: archive.name + ' / save ' + (i + 1)},
@@ -3441,7 +3533,7 @@ async function prepareImportSaves(files) {
 }
 
 async function importSave(save) {
-  if (save.files) return importDropOne(save.files, save.folderName, save.isPS4);
+  if (save.files) return importDropOne(save.files, save.folderName, save.isPS4, true);
   return importEncryptedOne(save);
 }
 
@@ -3504,7 +3596,7 @@ async function importEncryptedOne(save) {
   }
 }
 
-function showConfirmModal(msg, yesText, noText) {
+function showConfirmModal(msg, yesText, noText, download) {
   return new Promise(resolve => {
     const m = document.createElement('div');
     m.id = 'confirmModal';
@@ -3516,6 +3608,15 @@ function showConfirmModal(msg, yesText, noText) {
       + '<button class="btn grn" style="margin-right:8px" id="cmYes">' + (yesText || t('common.yes', 'Yes')) + '</button>'
       + '<button class="btn red" id="cmNo">' + (noText || t('common.cancel', 'Cancel')) + '</button>'
       + '</div>';
+    if (download) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'btn';
+      button.style.marginTop = '12px';
+      button.textContent = t('confirm.download_chives', 'Download corrected chives.json');
+      button.onclick = () => dl(download, download.name);
+      m.firstElementChild.appendChild(button);
+    }
     document.body.appendChild(m);
     m.querySelector('#cmYes').onclick = () => { m.remove(); resolve(true); };
     m.querySelector('#cmNo').onclick = () => { m.remove(); resolve(false); };
@@ -3614,9 +3715,9 @@ async function mountBrw(i) {
     log('Mounting ' + s.title_id + '/' + s.save_name + '...');
     let r = await fetch('/api/mount' + profileQuery({ idx: i }));
     let d = await r.json();
-    if (d.error) throw new Error(d.error);
+    if (!r.ok || d.error || !Array.isArray(d.files)) throw new Error(d.error || 'Invalid mount response');
     mt = true;
-    cf = d.files || [];
+    cf = d.files;
     aid = d.account_id || '';
     stitle = d.save_title || '';
     mtid = d.title_id || '';
@@ -3889,7 +3990,7 @@ async function dumpAllUsb(usbNum) {
   const m = document.getElementById('dumpAllModal');
   if (m) m.remove();
   const uid = curUid;
-  const titles = visibleBulkTitles();
+  const titles = visibleBulkTitles(true);
   if (!titles.length) { log('No saves to dump', 'err'); return; }
   bulkRunning = true;
   bsy = true;
@@ -4085,6 +4186,7 @@ function showCtxMenu(e, fname) {
     items += '<div onclick="ctxDownload(\'' + fn + '\')">' + t('common.download', 'Download') + '</div>';
   }
   items += '<div onclick="ctxUpload()">' + t('common.upload_file', 'Upload File') + '</div>';
+  items += '<div onclick="ctxUpload(true)">' + t('common.upload_folder', 'Upload Folder') + '</div>';
   if (fname) {
     const fn = esc(fname).replace(/'/g, "\\'");
     items += '<div class="ctx-del" onclick="ctxDelete(\'' + fn + '\')">' + t('common.delete', 'Delete') + '</div>';
@@ -4104,10 +4206,10 @@ function ctxDownload(name) {
   log('Downloading ' + name, 'ok');
 }
 
-function ctxUpload() {
+function ctxUpload(folder = false) {
   closeCtxMenu();
   const i = document.createElement('input');
-  i.type = 'file'; i.multiple = true;
+  i.type = 'file'; i.multiple = true; if (folder) i.webkitdirectory = true;
   i.onchange = () => { if (i.files.length) handleBrw(i.files) };
   i.click();
 }
@@ -4729,36 +4831,39 @@ async function handleBrw(files) {
   try {
     for (let j = 0; j < files.length; j++) {
       const file = files[j];
-      if (file.name.endsWith('.zip')) {
-        log('Extracting ' + file.name + ' (' + fmtB(file.size) + ')...');
+      const filename = file._path || file.webkitRelativePath || file.name;
+      if (!filename.includes('/') && /\.zip$/i.test(filename)) {
+        log('Extracting ' + filename + ' (' + fmtB(file.size) + ')...');
         const r = await fetch('/api/upload', {
           method: 'POST',
           headers: { 'Content-Type': 'application/octet-stream' },
           body: file
         });
         const d = await r.json();
+        if (!r.ok || d.error || !Number.isInteger(d.files)) throw new Error(d.error || 'ZIP upload failed');
         log('Extracted ' + d.files + ' files', 'ok');
       } else {
-        const ck = await fetch('/api/file_exists?name=' + encodeURIComponent(file.name));
+        const ck = await fetch('/api/file_exists?name=' + encodeURIComponent(filename));
         const ce = await ck.json();
         if (ce.exists) {
-          const ok = await confirmReplace(file.name);
-          if (!ok) { log('Skipped ' + file.name); continue }
+          const ok = await confirmReplace(filename);
+          if (!ok) { log('Skipped ' + filename); continue }
         }
-        log('Uploading ' + file.name + ' (' + fmtB(file.size) + ')...');
-        const r = await fetch('/api/upload_file?name=' + encodeURIComponent(file.name), {
+        log('Uploading ' + filename + ' (' + fmtB(file.size) + ')...');
+        const r = await fetch('/api/upload_file?name=' + encodeURIComponent(filename), {
           method: 'POST',
           headers: { 'Content-Type': 'application/octet-stream' },
           body: file
         });
         const d = await r.json();
-        if (d.ok) log('Added ' + file.name, 'ok');
+        if (d.ok) log('Added ' + filename, 'ok');
         else log(d.error, 'err');
       }
     }
     const r2 = await fetch('/api/files');
     const d2 = await r2.json();
-    cf = d2.files || [];
+    if (!r2.ok || d2.error || !Array.isArray(d2.files)) throw new Error(d2.error || 'File listing failed');
+    cf = d2.files;
     ex = new Set();
     /* folders start collapsed */
     renderF();

@@ -32,6 +32,7 @@
  #include <ps5/kernel.h>
  #include "sqlite3.h"
  #include "json_escape.h"
+ #include "file_copy.h"
  #include "CMP/ps5param.h"
  #include "CMP/pfs_rebuild.h"
  #include "CMP/lifecycle.h"
@@ -1569,38 +1570,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
   * mounts + PPR-authenticates cleanly but the game flags the save as
   * corrupted — see garlic-worker v1.1.6. fchmod after open is defensive
   * against a future umask that would clear world-write bits. */
- static int copy_file(const char *src, const char *dst) {
-     int sfd = open(src, O_RDONLY);
-     if (sfd < 0) return -1;
-     int dfd = open(dst, O_CREAT | O_WRONLY | O_TRUNC, 0777);
-     if (dfd < 0) { int saved_errno = errno; close(sfd); errno = saved_errno; return -2; }
-     fchmod(dfd, 0777);
-     char *buf = malloc(BUF_SIZE);
-     if (!buf) { close(sfd); close(dfd); errno = ENOMEM; return -3; }
-     int result = 0, saved_errno = 0;
-     for (;;) {
-         ssize_t n = read(sfd, buf, BUF_SIZE);
-         if (n < 0 && errno == EINTR) continue;
-         if (n < 0) { result = -4; saved_errno = errno; break; }
-         if (n == 0) break;
-         ssize_t offset = 0;
-         while (offset < n) {
-             ssize_t written = write(dfd, buf + offset, (size_t)(n - offset));
-             if (written < 0 && errno == EINTR) continue;
-             if (written <= 0) {
-                 result = -5; saved_errno = written < 0 ? errno : EIO;
-                 break;
-             }
-             offset += written;
-         }
-         if (result < 0) break;
-     }
-     free(buf);
-     close(sfd);
-     if (close(dfd) < 0 && result == 0) { result = -5; saved_errno = errno; }
-     if (result < 0) errno = saved_errno;
-     return result;
- }
+ /* copy_file() lives in file_copy.h so it can be tested on the host. */
 
  /* ── Recursive directory copy ───────────────────────────────────── */
  static int copy_dir_recursive_impl(const char *src, const char *dst, int skip_sidecar) {
@@ -2186,6 +2156,20 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
              memcpy(&info->system_blocks, val, n >= 8 ? 8 : 4);
          else if (strcmp(key, "PARAMS") == 0 || strcmp(key, "USER_PARAM") == 0) {
              if (n >= 4) memcpy(&info->user_param, val, 4);
+             if (strcmp(key, "PARAMS") == 0) {
+                 /* Prefer the explicit game ID. Older saves may only have the first ID. */
+                 const size_t offsets[] = {0x38, 0x2C};
+                 for (size_t j = 0; j < 2; j++) {
+                     size_t off = offsets[j];
+                     if (n < off + 9 || memcmp(val + off, "PPSA", 4) != 0) continue;
+                     if (n > off + 9 && val[off + 9] != 0) continue;
+                     size_t digit = 4;
+                     while (digit < 9 && val[off + digit] >= '0' && val[off + digit] <= '9') digit++;
+                     if (digit != 9) continue;
+                     memcpy(info->game_title_id, val + off, 9);
+                     break;
+                 }
+             }
          }
          else if (strcmp(key, "ACCOUNT_ID") == 0 && n >= 8)
              memcpy(&info->account_id, val, 8);
@@ -2196,9 +2180,6 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          else if (strcmp(key, "SAVEDATA_LIST_PARAM") == 0 && n >= 4) {
              memcpy(&info->list_param, val, 4);
              info->has_list_param = 1;
-         }
-         else if (strcmp(key, "CATEGORY") == 0) {
-             /* game_title_id from CATEGORY not needed, use title_id */
          }
      }
      /* Fall back to the legacy PARAMS field only when the SFO has no
@@ -2515,6 +2496,10 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          *local_aid = original_aid;
          return 4;
      }
+     if (!*local_aid) {
+         *local_aid = original_aid;
+         return 5;
+     }
      int result = patch_local_sfo_owner(path, (const uint8_t *)local_aid, uid, is_ps4);
      if (result >= 0) return result;
      if (patch_sfo_account(path, (const uint8_t *)local_aid, &uid) == 0) return 2;
@@ -2531,6 +2516,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          case 1: return "Owner identity recovered from another local save. Full ownership could not be verified; the game may report corrupt data.";
          case 2: return "Full ownership metadata unavailable. Imported with basic account/user changes only; the game may report corrupt data.";
          case 3: return "Ownership changes could not be verified. Imported anyway; the game may report corrupt data.";
+         case 5: return "Selected user has Account ID 0. Original ownership was retained.";
          case 4: return "Selected user Account ID could not be read. Imported with original ownership; the game may report corrupt data.";
          default: return "";
      }
@@ -3204,6 +3190,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          uint8_t cd[46]; memset(cd, 0, 46);
          cd[0]=0x50; cd[1]=0x4b; cd[2]=0x01; cd[3]=0x02;
          cd[4]=20; cd[6]=20;
+         cd[8]=0x08; /* Match the local header's data descriptor flag. */
          memcpy(cd+16, &e->crc, 4);
          memcpy(cd+20, &e->size, 4);
          memcpy(cd+24, &e->size, 4);
@@ -3513,7 +3500,11 @@ static int cloud_copy_staged_zip_target(const char *stage_path, const char *base
     cloud_backup_file_dir(base_path, title_id, user_id, dir, sizeof(dir));
     recursive_mkdir(dir);
     char final_path[MAX_PATH_LEN];
-    snprintf(final_path, sizeof(final_path), "%s/%s", dir, filename);
+    int length = snprintf(final_path, sizeof(final_path), "%s/%s", dir, filename);
+    if (length < 0 || (size_t)length + sizeof(".tmp") > sizeof(final_path)) {
+        snprintf(err, err_sz, "Backup path too long");
+        return -1;
+    }
     if (cloud_copy_file_atomic(stage_path, final_path, err, err_sz) < 0) return -1;
     if (out_path && out_path_sz)
         snprintf(out_path, out_path_sz, "%s", final_path);
@@ -5072,52 +5063,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
  }
 
  /* ── File listing as JSON ───────────────────────────────────────── */
- static int json_list_dir(char *out, size_t max, const char *base, const char *prefix) {
-     char dirpath[MAX_PATH_LEN];
-     if (prefix[0])
-         snprintf(dirpath, sizeof(dirpath), "%s/%s", base, prefix);
-     else
-         snprintf(dirpath, sizeof(dirpath), "%s", base);
-
-     DIR *d = opendir(dirpath);
-     if (!d) return 0;
-
-     int pos = 0, first = 1;
-     struct dirent *ent;
-     while ((ent = readdir(d))) {
-         if (ent->d_name[0] == '.') continue;
-         char fullpath[MAX_PATH_LEN];
-         snprintf(fullpath, sizeof(fullpath), "%s/%s", dirpath, ent->d_name);
-         struct stat st;
-         if (stat(fullpath, &st) < 0) continue;
-
-         char relpath[MAX_PATH_LEN];
-         if (prefix[0])
-             snprintf(relpath, sizeof(relpath), "%s/%s", prefix, ent->d_name);
-         else
-             snprintf(relpath, sizeof(relpath), "%s", ent->d_name);
-
-         if (!first) {
-             if (out && pos < (int)max - 1) out[pos] = ',';
-             pos++;
-         }
-         first = 0;
-         pos += snprintf(out ? out + pos : NULL, out ? max - pos : 0,
-             "{\"name\":\"%s\",\"dir\":%s,\"size\":%lld}",
-             relpath, S_ISDIR(st.st_mode) ? "true" : "false", (long long)st.st_size);
-         if (S_ISDIR(st.st_mode)) {
-             int room = out && (size_t)pos + 1 < max;
-             int children = json_list_dir(room ? out + pos + 1 : NULL,
-                                          room ? max - pos - 1 : 0, base, relpath);
-             if (children > 0) {
-                 if (room) out[pos] = ',';
-                 pos += 1 + children;
-             }
-         }
-     }
-     closedir(d);
-     return pos;
- }
+ #include "json_file_list.h"
 
  /* ── Robust recv (retries on EINTR) ─────────────────────────────── */
  static ssize_t recv_all(int sock, void *buf, size_t len) {
@@ -5237,6 +5183,17 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      return 0;
  }
 
+ static int cloud_read_settings(cloud_config_t *cfg, char *err, size_t err_sz) {
+     char *raw = NULL;
+     if (read_file_limited(CLOUD_CONFIG_PATH, &raw, 64 * 1024) < 0) {
+         snprintf(err, err_sz, "Cannot read %s", CLOUD_CONFIG_PATH);
+         return -1;
+     }
+     int result = cloud_parse_config_text(raw, cfg, err, err_sz);
+     free(raw);
+     return result;
+ }
+
  static void cloud_send_settings(int sock) {
      cloud_config_t cfg;
      char err[256] = {0};
@@ -5255,7 +5212,10 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          }
      }
      char cfg_json[32768], err_esc[512], json[34000];
-     cloud_config_to_json(&cfg, cfg_json, sizeof(cfg_json), 1);
+     if (cloud_config_to_json(&cfg, cfg_json, sizeof(cfg_json), 1) < 0) {
+         http_json(sock, "{\"error\":\"Cloud configuration is too large\"}");
+         return;
+     }
      json_escape(err, err_esc, sizeof(err_esc));
      snprintf(json, sizeof(json),
          "{\"ok\":true,\"exists\":%s,\"config_error\":\"%s\","
@@ -5267,7 +5227,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
  static void cloud_send_oauth_settings(int sock) {
      cloud_config_t cfg;
      char err[256] = {0};
-     if (cloud_load_config(&cfg, err, sizeof(err)) < 0) {
+     if (cloud_read_settings(&cfg, err, sizeof(err)) < 0) {
          char eesc[512], json[768];
          json_escape(err, eesc, sizeof(eesc));
          snprintf(json, sizeof(json), "{\"error\":\"%s\"}", eesc);
@@ -5302,7 +5262,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      cloud_config_t cfg, old_cfg;
      char old_err[128];
      cloud_config_t *oldp = NULL;
-     if (cloud_load_config(&old_cfg, old_err, sizeof(old_err)) == 0) oldp = &old_cfg;
+     if (cloud_read_settings(&old_cfg, old_err, sizeof(old_err)) == 0) oldp = &old_cfg;
      if (cloud_parse_config_text(body, &cfg, err, sizeof(err)) < 0) {
          char eesc[512], json[768];
          json_escape(err, eesc, sizeof(eesc));
@@ -5313,7 +5273,8 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      }
      cloud_merge_secrets(&cfg, oldp);
      /* Older UIs don't send keep_last; keep the stored value instead of resetting it. */
-     if (!json_find_key(body, "keep_last"))
+     const char *targets = json_find_key(body, "backup_targets");
+     if (oldp && (!targets || !json_find_key(targets, "keep_last")))
          cfg.targets.keep_last = old_cfg.targets.keep_last;
      if (cloud_save_config(&cfg, err, sizeof(err)) < 0) {
          char eesc[512], json[768];
@@ -6160,6 +6121,10 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          if (!g_mounted) { http_json(sock, "{\"exists\":false}"); return; }
          char fname[512] = {0};
          char *np = strstr(url, "name=");
+         if (np && strlen(np + 5) >= sizeof(fname)) {
+             http_json(sock, "{\"error\":\"File path too long\"}");
+             return;
+         }
          if (np) {
              strncpy(fname, np + 5, sizeof(fname) - 1);
              char *r = fname, *w = fname;
@@ -6471,12 +6436,16 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      if (strcmp(method, "GET") == 0 && strcmp(url, "/api/files") == 0) {
          if (!g_mounted) { http_json(sock, "{\"files\":[]}"); return; }
          int need = snprintf(NULL, 0, "{\"files\":[");
-         need += json_list_dir(NULL, 0, g_mount_point, "");
+         int files_len = json_list_dir(NULL, 0, g_mount_point, "");
+         if (files_len < 0) { http_json(sock, "{\"error\":\"File listing failed\"}"); return; }
+         need += files_len;
          need += snprintf(NULL, 0, "]}");
          char *json = malloc(need + 1);
          if (!json) { http_json(sock, "{\"error\":\"Out of memory\"}"); return; }
          int pos = snprintf(json, need + 1, "{\"files\":[");
-         pos += json_list_dir(json + pos, need + 1 - pos, g_mount_point, "");
+         int written = json_list_dir(json + pos, need + 1 - pos, g_mount_point, "");
+         if (written != files_len) { free(json); http_json(sock, "{\"error\":\"File listing changed; retry\"}"); return; }
+         pos += written;
          snprintf(json + pos, need + 1 - pos, "]}");
          http_json(sock, json);
          free(json);
@@ -6722,23 +6691,31 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          }
 
          const char *tid = sfo_title_id[0] ? sfo_title_id : g_saves[idx].title_id;
+         char escaped_tid[64], escaped_name[sizeof(g_saves[idx].save_name)*2], escaped_root[MAX_PATH_LEN*2];
+         json_escape(tid, escaped_tid, sizeof(escaped_tid));
+         json_escape(g_saves[idx].save_name, escaped_name, sizeof(escaped_name));
+         json_escape(browse_root, escaped_root, sizeof(escaped_root));
          int need = snprintf(NULL, 0,
              "{\"title_id\":\"%s\",\"save_name\":\"%s\",\"mount\":\"%s\","
              "\"account_id\":\"%s\",\"save_title\":\"%s\",\"sfo_zeroed\":%s,\"db_found\":%s,\"blob_found\":%s,\"files\":[",
-             tid, g_saves[idx].save_name, browse_root, acct_id, save_title,
+             escaped_tid, escaped_name, escaped_root, acct_id, save_title,
              sfo_zeroed ? "true" : "false", sfo_db_found ? "true" : "false",
              sfo_from_blob ? "true" : "false");
-         need += json_list_dir(NULL, 0, browse_root, "");
+         int files_len = json_list_dir(NULL, 0, browse_root, "");
+         if (files_len < 0) { unmount_save(); http_json(sock, "{\"error\":\"File listing failed\"}"); return; }
+         need += files_len;
          need += snprintf(NULL, 0, "]}");
          char *json = malloc(need + 1);
          if (!json) { http_json(sock, "{\"error\":\"Out of memory\"}"); return; }
          int pos = snprintf(json, need + 1,
              "{\"title_id\":\"%s\",\"save_name\":\"%s\",\"mount\":\"%s\","
              "\"account_id\":\"%s\",\"save_title\":\"%s\",\"sfo_zeroed\":%s,\"db_found\":%s,\"blob_found\":%s,\"files\":[",
-             tid, g_saves[idx].save_name, browse_root, acct_id, save_title,
+             escaped_tid, escaped_name, escaped_root, acct_id, save_title,
              sfo_zeroed ? "true" : "false", sfo_db_found ? "true" : "false",
              sfo_from_blob ? "true" : "false");
-         pos += json_list_dir(json + pos, need + 1 - pos, browse_root, "");
+         int written = json_list_dir(json + pos, need + 1 - pos, browse_root, "");
+         if (written != files_len) { free(json); unmount_save(); http_json(sock, "{\"error\":\"File listing changed; retry\"}"); return; }
+         pos += written;
          snprintf(json + pos, need + 1 - pos, "]}");
          http_json(sock, json);
          free(json);
@@ -8050,6 +8027,10 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
 
          char fname[512] = {0};
          char *np = strstr(url, "name=");
+         if (np && strlen(np + 5) >= sizeof(fname)) {
+             http_json(sock, "{\"error\":\"File path too long\"}");
+             return;
+         }
          if (np) {
              strncpy(fname, np + 5, sizeof(fname) - 1);
              /* URL-decode %xx sequences */
@@ -8093,9 +8074,8 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
 
          int fd = open(filepath, O_CREAT | O_WRONLY | O_TRUNC, 0777);
          if (fd < 0) {
-             char json[256];
-             snprintf(json, sizeof(json), "{\"error\":\"Cannot create %s\"}", fname);
-             http_json(sock, json); return;
+             http_json(sock, "{\"error\":\"Cannot create file in mounted save\"}");
+             return;
          }
 
          if (body_in_buf > clen) body_in_buf = clen;
@@ -9063,12 +9043,12 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                  if (db_exists) {
                      snprintf(sql, sizeof(sql),
                          "UPDATE savedata SET main_title='%s', mtime='%s', account_id=%lld, user_id=%u, is_broken=0, "
-                         "blocks=%llu, free_blocks=%llu, size_kib=%llu, system_blocks=%llu "
+                         "blocks=%llu, free_blocks=%llu, size_kib=%llu, system_blocks=%llu, game_title_id='%s' "
                          "WHERE title_id='%s' AND dir_name='%s'",
                          esc_title, mtime, (long long)(int64_t)aid_val, uid,
                          (unsigned long long)import_usage.blocks,(unsigned long long)import_usage.free_blocks,
                          (unsigned long long)import_usage.size_kib,(unsigned long long)import_usage.system_blocks,
-                         sfo.title_id, sfo.dir_name);
+                         sfo.game_title_id, sfo.title_id, sfo.dir_name);
                  } else {
                      snprintf(sql, sizeof(sql),
                          "INSERT INTO savedata (title_id, dir_name, main_title, sub_title, detail,"
@@ -9079,7 +9059,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                          sfo.title_id, sfo.dir_name, esc_title,
                          sfo.list_param, (unsigned long long)import_usage.blocks,(unsigned long long)import_usage.free_blocks,
                          (unsigned long long)import_usage.size_kib,mtime,
-                         (long long)(int64_t)aid_val, uid, sfo.title_id,(unsigned long long)import_usage.system_blocks);
+                         (long long)(int64_t)aid_val, uid, sfo.game_title_id,(unsigned long long)import_usage.system_blocks);
                  }
                  ret = sqlite3_exec(db, sql, NULL, 0, &err_msg);
                  if (ret != SQLITE_OK) { printf("[GarlicMgr] import_usb: DB error: %s\n", err_msg); sqlite3_free(err_msg); }
@@ -9514,12 +9494,12 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              if (db_exists) {
                  snprintf(sql, sizeof(sql),
                      "UPDATE savedata SET main_title='%s', mtime='%s', account_id=%lld, user_id=%u, is_broken=0, "
-                         "blocks=%llu, free_blocks=%llu, size_kib=%llu, system_blocks=%llu "
+                         "blocks=%llu, free_blocks=%llu, size_kib=%llu, system_blocks=%llu, game_title_id='%s' "
                      "WHERE title_id='%s' AND dir_name='%s'",
                      esc_title, mtime, (long long)(int64_t)aid_val, uid,
                      (unsigned long long)import_usage.blocks,(unsigned long long)import_usage.free_blocks,
                      (unsigned long long)import_usage.size_kib,(unsigned long long)import_usage.system_blocks,
-                     sfo.title_id, sfo.dir_name);
+                     sfo.game_title_id, sfo.title_id, sfo.dir_name);
              } else {
                  snprintf(sql, sizeof(sql),
                      "INSERT INTO savedata (title_id, dir_name, main_title, sub_title, detail,"
@@ -9530,7 +9510,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                      sfo.title_id, sfo.dir_name, esc_title,
                      sfo.list_param, (unsigned long long)import_usage.blocks,(unsigned long long)import_usage.free_blocks,
                      (unsigned long long)import_usage.size_kib,mtime,
-                     (long long)(int64_t)aid_val, uid, sfo.title_id,(unsigned long long)import_usage.system_blocks);
+                     (long long)(int64_t)aid_val, uid, sfo.game_title_id,(unsigned long long)import_usage.system_blocks);
              }
              ret = sqlite3_exec(db, sql, NULL, 0, &err_msg);
              if (ret != SQLITE_OK) {
@@ -9649,6 +9629,8 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              http_json(sock, "{\"error\":\"param.sfo missing TITLE_ID or SAVEDATA_DIRECTORY\"}");
              return;
          }
+         if (!sfo.game_title_id[0])
+             snprintf(sfo.game_title_id, sizeof(sfo.game_title_id), "%s", sfo.title_id);
          /* Detect PS4 vs PS5 from SFO FORMAT field: "obs"=PS4, "ppr"=PS5 */
          g_enc_ps4 = sfo_is_ps4(&sfo, g_enc_ps4);
          printf("[GarlicMgr] import: title_id=%s dir=%s title=%s blocks=%llu FORMAT=%s %s\n",
@@ -9902,13 +9884,13 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              snprintf(sql, sizeof(sql),
                  "UPDATE savedata SET main_title='%s', sub_title='%s', detail='%s',"
                  "is_broken=0, user_param=%u, blocks=%llu, free_blocks=%llu, size_kib=%llu, system_blocks=%llu,"
-                 "mtime='%s', account_id=%lld, user_id=%u "
+                 "mtime='%s', account_id=%lld, user_id=%u, game_title_id='%s' "
                  "WHERE title_id='%s' AND dir_name='%s'",
                  esc_title, esc_sub, esc_detail,
                  sfo.list_param,(unsigned long long)import_usage.blocks,(unsigned long long)import_usage.free_blocks,
                  (unsigned long long)import_usage.size_kib,(unsigned long long)import_usage.system_blocks,
                  mtime, (long long)(int64_t)aid_val, uid,
-                 sfo.title_id, sfo.dir_name);
+                 sfo.game_title_id, sfo.title_id, sfo.dir_name);
          } else {
              snprintf(sql, sizeof(sql),
                  "INSERT INTO savedata (title_id, dir_name, main_title, sub_title, detail,"
