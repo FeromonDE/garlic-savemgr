@@ -1094,3 +1094,63 @@ test('mounted folder upload preserves relative file paths', async ({page})=>{
   });
   expect(names).toEqual(['folder/sub/file.bin']);
 });
+
+test('direct Drive uses the console request, not the browser uploader', async ({page}) => {
+  const calls = [];
+  await openApp(page, {
+    '/api/cloud/status': route => json(route, {profile_scoped_manual_backups:true, all_profile_title_backups:true}),
+    '/api/cloud/upload_title': (route, url) => {
+      calls.push({uid:url.searchParams.get('uid'), all:url.searchParams.get('profiles'), method:route.request().method(), local:route.request().headers()['x-garlic-local']});
+      return json(route, {ok:true});
+    },
+    '/api/cloud/google/test': route => {
+      calls.push({test:true,method:route.request().method(),local:route.request().headers()['x-garlic-local']});
+      return json(route, {ok:true,message:'Direct test successful'});
+    },
+    '/api/settings/cloud': route => json(route, {config:{enabled:true,provider:'google_drive',google_drive:{mode:'direct',auth_mode:'oauth_refresh'},backup_targets:{google_drive:{enabled:true}}}}),
+    '/api/cloud/garlicsaves/list': route => json(route, {connected:false})
+  });
+  const result = await page.evaluate(async () => {
+    const cfg = {backup_targets:{google_drive:{enabled:true}},google_drive:{mode:'direct'}};
+    await startProfileCloudUpload('/api/cloud/upload_title',{id:'PPSA12345'},curUid);
+    await startProfileCloudUpload('/api/cloud/upload_title',{id:'PPSA12345',profiles:'all'});
+    return [hasPs5BackupTargets(cfg), browserDriveBackupEnabled(cfg),hasPs5BackupTargets({backup_targets:{garlicsaves:{enabled:true}}})];
+  });
+  expect(result).toEqual([true,false,true]);
+  await page.locator('nav .tab[data-tab="settings"]').click();
+  await expect(page.locator('#setDriveMode')).toHaveValue('direct');
+  await page.evaluate(() => testDriveAccess());
+  expect(calls).toEqual([
+    {uid:'18c60ea3',all:null,method:'POST',local:'1'},
+    {uid:null,all:'all',method:'POST',local:'1'},
+    {test:true,method:'POST',local:'1'}
+  ]);
+});
+
+test('GarlicSaves lists only selected profile archives and strict title validation', async ({page}) => {
+  const requests = [];
+  await openApp(page, {
+    '/api/cloud/garlicsaves/list': (route,url) => {
+      requests.push([url.searchParams.get('uid'),route.request().method(),route.request().headers()['x-garlic-local']]);
+      return json(route,{connected:true,backups:[
+        {id:'a',state:'ready',name:'PPSA12345_Alice~18c60ea3.zip',title_id:'PPSA12345',size_bytes:10,created_at:'2026-12-31'},
+        {id:'b',state:'ready',name:'PPSA12345_Bob~28c60ea3.zip',title_id:'PPSA12345',size_bytes:10,created_at:'2026-12-31'},
+        {id:'c',state:'ready',name:'legacy.zip',title_id:'PPSA12345',size_bytes:10,created_at:'2026-12-31'}
+      ]});
+    },
+    '/api/cloud/garlicsaves/dbcatalog': route => json(route,{connected:false})
+  });
+  await page.locator('nav .tab[data-tab="import"]').click();
+  await page.getByRole('button',{name:'GarlicSaves Cloud',exact:true}).click();
+  await expect(page.locator('#garlicRestore')).toContainText('Alice');
+  await expect(page.locator('#garlicRestore')).not.toContainText('Bob');
+  await expect(page.locator('#garlicRestore')).not.toContainText('legacy.zip');
+  expect(requests).toEqual([['18c60ea3','POST','1']]);
+  const zip = storedZip([['PPSA12345/sdimg_slot',Buffer.from([2,0,0,0])]]);
+  const valid = await page.evaluate(async bytes => (await garlicSlots(new Blob([new Uint8Array(bytes)]),'PPSA12345')).length,Array.from(zip));
+  expect(valid).toBe(1);
+  await expect(page.evaluate(async bytes => garlicSlots(new Blob([new Uint8Array(bytes)]),'PPSA54321'),Array.from(zip))).rejects.toThrow();
+  await page.locator('nav .tab[data-tab="online"]').click();
+  await page.getByRole('button',{name:'GarlicSaves Save DB',exact:true}).click();
+  await expect(page.locator('#dbConnect')).toBeVisible();
+});

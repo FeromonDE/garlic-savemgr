@@ -1,4 +1,7 @@
 window.GARLIC_I18N['de'] = {
+    'settings.cloud_profile_targets': 'Eine ZIP pro Profil und Format, an alle aktivierten Ziele.',
+    'settings.direct_live': 'Direkt von der PS5 (HTTPS)',
+    'settings.direct_profile_note': 'Direkt per HTTPS in Spiel- und Profilordner, ohne Browser. OAuth2 erforderlich. Vor dem Test Einstellungen speichern.',
     'bulk.all': 'Alle',
     'bulk.cloud': 'Cloud',
     'bulk.decrypted': 'Entschlüsselt',

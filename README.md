@@ -119,7 +119,9 @@ Supported destinations:
 - `usb`: writes encrypted/restorable ZIP archives to a connected USB drive, defaulting to `/mnt/usb0/garlic-backups`.
 - `ftp`: uploads from the PS5 to a passive plain FTP server.
 - `google_drive` with `"mode": "browser"`: the browser fetches the backup ZIP from the PS5 and uploads it to Google Drive. Use service-account auth for Shared Drives, or Browser OAuth Token auth for normal personal My Drive folders.
-- `google_drive` with `"mode": "direct"`: configurable, but disabled in this payload build because the PS5 SDK image exposes `libSceSsl.so` without public SSL headers for a safe HTTPS implementation.
+- `google_drive` with `"mode": "direct"`: uploads directly from the PS5 using BearSSL HTTPS and OAuth2, with a separate title/profile folder. Service accounts remain supported in browser mode only.
+- `garlicsaves`: optional private cloud backups using a separate per-profile device authorization. The readable archive name carries the profile UID suffix to distinguish profiles sharing a GarlicSaves account. Restore from Import → GarlicSaves Cloud shows backups produced by this fork for the selected profile. Legacy cloud archives without the marker are not listed (download those from the GarlicSaves site and import manually).
+- Online → GarlicSaves Save DB: independently authorize the selected profile, search PS4/PS5 community saves and select slots to import. Apollo remains available.
 
 The legacy top-level `provider` field still works, but `backup_targets` can enable multiple destinations at once. Manual title backups package one encrypted/restorable ZIP for the selected profile. Automatic title backups package one ZIP per PS4/PS5 console profile. Each archive is staged under `/data/garlic/tmp` and sent to the enabled destinations.
 
@@ -130,7 +132,7 @@ Every backup writes a new timestamped ZIP (`<target>/<TitleID>/<ProfileNickname>
 - `0` (default): keep everything, same as before.
 - `N` (1-1000): after a ZIP is written successfully to the `local` or `usb` target, only the N newest ZIPs of the same series stay in that folder; older ones are deleted and each deletion is logged.
 
-A series is every file in the same folder named `<YYYYMMDD-HHMMSS>_<rest>` with the same `<rest>` as the new file (same title, profile, and backup type or save). Files with other names, `.tmp` files and folders are never touched. The ZIP that was just written is always kept, even if a file with a newer timestamp exists (for example after a clock change); it counts as one of the N. FTP and Google Drive are not pruned. If a POST to `/api/settings/cloud` leaves out `keep_last`, the stored value is kept.
+A series is every file in the same folder named `<YYYYMMDD-HHMMSS>_<rest>` with the same `<rest>` as the new file (same title, profile, and backup type or save). Files with other names, `.tmp` files and folders are never touched. The ZIP that was just written is always kept, even if a file with a newer timestamp exists (for example after a clock change); it counts as one of the N. FTP, Google Drive and GarlicSaves are not pruned. If a POST to `/api/settings/cloud` leaves out `keep_last`, the stored value is kept.
 
 For Google Drive browser mode, the Drive folder ID is required. Folder names like `ps5_saves` are not accepted as IDs. Service accounts do not have storage quota in normal My Drive folders, so they can only upload to Shared Drives or Workspace delegated drives. For a personal My Drive folder, select Browser OAuth Token in Settings and paste a Drive-scoped access token. Settings -> Test Drive Access verifies the selected auth can see and upload to the folder.
 
@@ -144,15 +146,15 @@ Auto upload behavior:
 - Local, USB, and FTP store each profile's ZIP under `<target>/<TitleID>/<ProfileNickname>/`, for example `PPSA01234/Player-One/`. Garlic reads the nickname from the local console profile. If the nickname is missing, it uses `User~<UserID>`. If nicknames collide or a name is reserved, Garlic appends the local ID to the folder name. Local and USB write `.tmp` files first, then rename them when complete. Retention applies separately inside each profile's folder.
 - Google Drive browser mode writes pending ZIPs to `/data/garlic/cloud_queue/`. When the Settings page is open with valid Drive auth, it uploads each profile's ZIP to `<configured Drive folder>/<TitleID>/<ProfileNickname>/`, creating folders as needed.
 - Existing archives in `all` and legacy pending Drive backups remain accessible in their existing layouts.
-- Google Drive direct mode remains unsupported, but can still queue browser uploads when `queue_for_browser_drive` is true.
+- Google Drive direct mode uploads immediately from the PS5 over HTTPS, using the same title/profile hierarchy; it never enters the browser queue.
 
 The manual API endpoints are:
 
 - `GET /api/settings/cloud`
 - `POST /api/settings/cloud`
 - `GET /api/cloud/status`
-- `GET /api/cloud/upload?idx=N&uid=<hex>&mode=enc`
-- `GET /api/cloud/upload_title?id=<title_id>&uid=<hex>&mode=enc`
+- `POST /api/cloud/upload?idx=N&uid=<hex>&mode=enc`
+- `POST /api/cloud/upload_title?id=<title_id>&uid=<hex>&mode=enc`
 - `GET /api/cloud/package?idx=N&uid=<hex>`
 - `GET /api/cloud/package_title?id=<title_id>&uid=<hex>`
 - `GET /api/cloud/auto_status`
@@ -247,3 +249,7 @@ Requires the [PS5 Payload SDK](https://github.com/ps5-payload-dev/sdk).
 make PS5_PAYLOAD_SDK=/path/to/ps5-payload-sdk
 ```
 
+
+### Build 2.0.17
+
+Initialize the pinned TLS dependency: `git submodule update --init --recursive`. GarlicSaves is off by default. Choose Settings → Backup Destinations and connect each PS5 user separately, then enable and save the desired destination. Direct Drive requires writable folder access and OAuth2 refresh credentials. Use the console web UI at its numeric LAN address for protected cloud actions. The new cloud restore browser enforces the upstream 512 MiB download cap; transfer larger archives manually.

@@ -32,6 +32,9 @@
  #include <ps5/kernel.h>
  #include "sqlite3.h"
  #include "json_escape.h"
+ #include "garlicsaves.h"
+ #include "gdrive_direct.h"
+ #include "url_query.h"
  #include "file_copy.h"
  #include "CMP/ps5param.h"
  #include "CMP/pfs_rebuild.h"
@@ -300,6 +303,7 @@
      cloud_file_target_t usb;
      int ftp_enabled;
      int drive_enabled;
+     int garlicsaves_enabled;
      int keep_last; /* 0 = keep all; N>0 = keep N newest per series (local/USB only) */
  } cloud_targets_config_t;
 
@@ -458,6 +462,7 @@
      }
      cfg->targets.ftp_enabled = json_get_object_bool_default(targets, "ftp", "enabled", cfg->targets.ftp_enabled);
      cfg->targets.drive_enabled = json_get_object_bool_default(targets, "google_drive", "enabled", cfg->targets.drive_enabled);
+     cfg->targets.garlicsaves_enabled = json_get_object_bool_default(targets, "garlicsaves", "enabled", 0);
      cfg->targets.keep_last = json_get_int_default(targets, "keep_last", cfg->targets.keep_last);
      if (cfg->targets.keep_last < 0) cfg->targets.keep_last = 0;
      if (cfg->targets.keep_last > 1000) cfg->targets.keep_last = 1000;
@@ -679,7 +684,8 @@
          "    \"local\": { \"enabled\": %s, \"path\": \"%s\" },\n"
          "    \"usb\": { \"enabled\": %s, \"path\": \"%s\" },\n"
          "    \"ftp\": { \"enabled\": %s },\n"
-         "    \"google_drive\": { \"enabled\": %s }\n"
+         "    \"google_drive\": { \"enabled\": %s },\n"
+         "    \"garlicsaves\": { \"enabled\": %s }\n"
          "  },\n"
          "  \"google_drive\": {\n"
          "    \"mode\": \"%s\",\n"
@@ -718,6 +724,7 @@
          cfg->targets.usb.enabled ? "true" : "false", usb_path,
          cfg->targets.ftp_enabled ? "true" : "false",
          cfg->targets.drive_enabled ? "true" : "false",
+         cfg->targets.garlicsaves_enabled ? "true" : "false",
          drive_mode, auth_mode, folder_id, client_id, client_secret, refresh_token, access_token,
          sa_type, sa_project, sa_key_id, sa_key, sa_email, sa_client_id,
          sa_auth_uri, sa_token_uri, sa_auth_cert, sa_client_cert, sa_universe);
@@ -1047,6 +1054,11 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      if (flags >= 0) fcntl(fd, F_SETFL, flags);
      return fd;
  }
+
+int gdrive_host_tcp_connect(const char *host, int port, char *err, size_t err_sz) {
+    return tcp_connect_host(host, port, err, err_sz);
+}
+
 
  static int ftp_read_line(int fd, char *line, size_t line_sz) {
      size_t n = 0;
@@ -4210,6 +4222,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      if (!cloud_title_is_watched(cfg, title_id) &&
          !(app_title && app_title[0] && cloud_title_is_watched(cfg, app_title))) return 0;
      if (cfg->targets.local.enabled || cfg->targets.usb.enabled || cfg->targets.ftp_enabled ||
+         cfg->targets.garlicsaves_enabled || (cfg->targets.drive_enabled && !strcmp(cfg->drive.mode, "direct")) ||
          (cfg->targets.drive_enabled && cfg->auto_backup.queue_for_browser_drive &&
           strcmp(cfg->drive.mode, "browser") == 0)) {
          cloud_job_args_t *job = calloc(1, sizeof(*job));
@@ -4521,8 +4534,25 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
  }
 
  /* Stage once and publish the same ZIP to each enabled destination. */
+typedef struct {
+    int base;
+    int span;
+    const char *name;
+    const char *destination;
+} cloud_drive_progress_t;
+
+static int cloud_drive_progress(uint64_t sent, uint64_t total, void *user) {
+    cloud_drive_progress_t *dp = user;
+    int pct = total ? (int)(sent * 100 / total) : 100;
+    char msg[96];
+    snprintf(msg, sizeof(msg), "Uploading to %s (%d%%)",
+             dp->destination ? dp->destination : "Google Drive", pct);
+    cloud_set_step(dp->base + (dp->span * pct / 100), msg, dp->name);
+    return garlic_lifecycle_stopping() ? 1 : 0;
+}
+
  static int cloud_publish_backup(const cloud_config_t *cfg, const char *target_title,
-                             const char *target_user, const char *remote_name, const char *legacy_name,
+                             const char *target_user, const char *uid, const char *remote_name, const char *legacy_name,
                              const zip_file_t *files, int nfiles, char *iobuf,
                              int auto_job, const char *profile_folder, int progress, int span,
                              int *completed, int *attempted,
@@ -4537,8 +4567,9 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
     int drive_queue_enabled = auto_job && cfg->targets.drive_enabled &&
                               cfg->auto_backup.queue_for_browser_drive &&
                               strcmp(cfg->drive.mode, "browser") == 0;
+    int drive_direct_enabled = cfg->targets.drive_enabled && !strcmp(cfg->drive.mode, "direct");
     int target_total = !!cfg->targets.local.enabled + !!cfg->targets.usb.enabled +
-                       !!cfg->targets.ftp_enabled + !!drive_queue_enabled;
+                       !!cfg->targets.ftp_enabled + !!drive_queue_enabled + !!drive_direct_enabled + !!cfg->targets.garlicsaves_enabled;
     *attempted += target_total;
     if (!target_total) {
         snprintf(err, err_sz, "No backup targets are enabled");
@@ -4638,6 +4669,50 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
         if (!auto_job) notify("Garlic SaveMgr: %s", step_msg);
     }
 
+    for (int service = 0; service < 2; service++) {
+        if (service == 0 ? !drive_direct_enabled : !cfg->targets.garlicsaves_enabled) continue;
+        const char *label = service == 0 ? "Google Drive" : "GarlicSaves";
+        target_err[0] = 0;
+        cloud_drive_progress_t dp = {
+            .base = progress + target_done * span / target_total,
+            .span = (target_done + 1) * span / target_total - target_done * span / target_total,
+            .name = remote_name, .destination = label
+        };
+        int ok = 0;
+        if (!service) {
+            gdrive_direct_creds_t creds = {
+                cfg->drive.client_id, cfg->drive.client_secret, cfg->drive.refresh_token,
+                cfg->drive.access_token, cfg->drive.folder_id
+            };
+            char file_id[256];
+            if (strcmp(cfg->drive.auth_mode, "service_account") == 0)
+                snprintf(target_err, sizeof(target_err), "Direct Drive requires OAuth credentials");
+            else
+                ok = gdrive_direct_upload(&creds, stage_path, remote_name, target_title, target_user,
+                          cloud_drive_progress, &dp, file_id, sizeof(file_id), target_err, sizeof(target_err)) == 0;
+        } else if (!uid || strlen(uid) != 8 || !valid_profile_id(uid)) {
+            snprintf(target_err, sizeof(target_err), "GarlicSaves needs an individual connected PS5 profile");
+        } else {
+            char name[256];
+            size_t name_len = strlen(remote_name) - 4;
+            if (name_len > 187) name_len = 187;
+            while (name_len && ((unsigned char)remote_name[name_len] & 0xC0) == 0x80) name_len--;
+            snprintf(name, sizeof(name), "%.*s~%s.zip", (int)name_len, remote_name, uid);
+            ok = gs_upload(stage_path, name, target_title, uid, cloud_drive_progress, &dp, target_err, sizeof(target_err)) == 0;
+        }
+        target_done++;
+        if (ok) {
+            success_count++;
+            snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
+                     "%s%s:%s/%s/%s", all_paths[0] ? "; " : "", label, target_title, target_user, remote_name);
+        } else {
+            fail_count++;
+            snprintf(err + strlen(err), err_sz - strlen(err), "%s%s: %s", err[0] ? "; " : "", label, target_err);
+        }
+        snprintf(step_msg, sizeof(step_msg), "%s %s (%d/%d)", label, ok ? "done" : "failed", target_done, target_total);
+        cloud_set_step(progress + target_done * span / target_total, step_msg, remote_name);
+        if (!auto_job) notify("Garlic SaveMgr: %s", step_msg);
+    }
     unlink(stage_path);
     *completed += success_count;
     snprintf(result, result_sz, "%d/%d targets complete: %s",
@@ -4767,7 +4842,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
 
          int progress = 10 + current * 90 / expected;
          int span = 10 + (current + 1) * 90 / expected - progress;
-         if (files && cloud_publish_backup(&cfg, title_id, target_user, filename, legacy_name,
+         if (files && cloud_publish_backup(&cfg, title_id, target_user, uid, filename, legacy_name,
                                           files, nfiles, iobuf, job->auto_job, uid[0] ? folder : NULL, progress, span,
                                           &completed, &attempted, result, sizeof(result),
                                           archive_err, sizeof(archive_err)) == 0) {
@@ -5219,7 +5294,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      json_escape(err, err_esc, sizeof(err_esc));
      snprintf(json, sizeof(json),
          "{\"ok\":true,\"exists\":%s,\"config_error\":\"%s\","
-         "\"direct_drive_supported\":false,\"config\":%s}",
+         "\"direct_drive_supported\":true,\"config\":%s}",
          ok ? "true" : "false", err_esc, cfg_json);
      http_json(sock, json);
  }
@@ -5276,6 +5351,8 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      const char *targets = json_find_key(body, "backup_targets");
      if (oldp && (!targets || !json_find_key(targets, "keep_last")))
          cfg.targets.keep_last = old_cfg.targets.keep_last;
+     if (oldp && (!targets || !json_find_key(targets, "garlicsaves")))
+         cfg.targets.garlicsaves_enabled = old_cfg.targets.garlicsaves_enabled;
      if (cloud_save_config(&cfg, err, sizeof(err)) < 0) {
          char eesc[512], json[768];
          json_escape(err, eesc, sizeof(eesc));
@@ -5370,7 +5447,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          "{\"config_ok\":%s,\"enabled\":%s,\"provider\":\"%s\",\"drive_mode\":\"%s\","
          "\"host\":\"%s\",\"port\":%d,"
          "\"remote_path\":\"%s\",\"use_tls\":%s,\"watch_count\":%d,"
-         "\"direct_drive_supported\":false,\"profile_scoped_manual_backups\":true,"
+         "\"direct_drive_supported\":true,\"profile_scoped_manual_backups\":true,"
          "\"all_profile_title_backups\":true,"
          "\"running\":%s,\"progress\":%d,\"active\":\"%s\","
          "\"last_ok\":%s,\"last_error\":\"%s\",\"last_remote\":\"%s\","
@@ -5809,6 +5886,88 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      return 0;
  }
 
+ static void cloud_send_drive_direct_test(int sock) {
+     cloud_config_t cfg;
+     char err[512] = {0}, info[384] = {0}, esc[1024], json[1200];
+     memset(&cfg, 0, sizeof(cfg));
+     if (cloud_read_settings(&cfg, err, sizeof(err)) < 0) {
+         if (!err[0]) snprintf(err, sizeof(err), "Cloud settings are not configured");
+     } else if (!strcmp(cfg.drive.auth_mode, "service_account")) {
+         snprintf(err, sizeof(err), "Direct Drive requires OAuth credentials");
+     } else {
+         gdrive_direct_creds_t creds = {
+             .client_id = cfg.drive.client_id,
+             .client_secret = cfg.drive.client_secret,
+             .refresh_token = cfg.drive.refresh_token,
+             .access_token = cfg.drive.access_token,
+             .folder_id = cfg.drive.folder_id,
+         };
+         gdrive_direct_test(&creds, info, sizeof(info), err, sizeof(err));
+     }
+     memset(&cfg, 0, sizeof(cfg));
+     if (err[0]) {
+         json_escape(err, esc, sizeof(esc));
+         snprintf(json, sizeof(json), "{\"ok\":false,\"error\":\"%s\"}", esc);
+     } else {
+         json_escape(info, esc, sizeof(esc));
+         snprintf(json, sizeof(json), "{\"ok\":true,\"message\":\"%s\"}", esc);
+     }
+     http_json(sock, json);
+ }
+
+/* Only the console's own web UI may drive a backup authorization.
+ * A cross-origin preflight never receives permissive CORS headers here. */
+static int gs_local_request(int sock, const char *req) {
+    struct sockaddr_in addr;
+    socklen_t len = sizeof(addr);
+    char ip[INET_ADDRSTRLEN], origin[80];
+    if (getsockname(sock, (struct sockaddr *)&addr, &len) != 0 ||
+        !inet_ntop(AF_INET, &addr.sin_addr, ip, sizeof(ip))) return 0;
+    snprintf(origin, sizeof(origin), "\r\nOrigin: http://%s:%d\r\n", ip, PORT);
+    const char *end = strstr(req, "\r\n\r\n");
+    const char *o = strcasestr(req, origin);
+    const char *x = strcasestr(req, "\r\nX-Garlic-Local: 1\r\n");
+    return end && o && o < end && x && x < end;
+}
+
+static void gs_local_response(int sock, const char *status, const char *body) {
+    char header[256];
+    int n = snprintf(header, sizeof(header),
+        "HTTP/1.1 %s\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n"
+        "Content-Length: %zu\r\nConnection: close\r\n\r\n", status, strlen(body));
+    if (send_all_fd(sock, header, (size_t)n) == 0) send_all_fd(sock, body, strlen(body));
+}
+
+static void gs_local_action(int sock, const char *method, const char *url, const char *req) {
+    if (strcmp(method, "POST") || !gs_local_request(sock, req)) {
+        gs_local_response(sock, "403 Forbidden", "{\"error\":\"Use the PS5 web interface.\"}");
+        return;
+    }
+    const char *start = url + sizeof("/api/cloud/garlicsaves/") - 1;
+    char action[16] = {0}, uid[16] = {0}, id[1024] = {0}, err[256] = {0}, *json = NULL;
+    size_t count = strcspn(start, "?");
+    if (count < sizeof(action)) memcpy(action, start, count);
+    url_query_param(url, "uid", uid, sizeof(uid));
+    url_query_param(url, "id", id, sizeof(id));
+    char profile_path[64];
+    struct stat profile_stat;
+    snprintf(profile_path, sizeof(profile_path), "/user/home/%s", uid);
+    if (strlen(uid) != 8 || !valid_profile_id(uid) ||
+        stat(profile_path, &profile_stat) || !S_ISDIR(profile_stat.st_mode)) {
+        gs_local_response(sock, "400 Bad Request", "{\"error\":\"Invalid PS5 profile\"}");
+        return;
+    }
+    if (gs_action(action, uid, id, sock, &json, err, sizeof(err)) == 0) {
+        if (json) gs_local_response(sock, "200 OK", json);
+    } else {
+        char escaped[512], body[544];
+        json_escape(err[0] ? err : "Invalid backup request", escaped, sizeof(escaped));
+        snprintf(body, sizeof(body), "{\"error\":\"%s\"}", escaped);
+        gs_local_response(sock, "400 Bad Request", body);
+    }
+    free(json);
+}
+
  void *request_thread(void *arg) {
      int sock = *(int *)arg;
      free(arg);
@@ -5838,6 +5997,19 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      sscanf(req, "%7s %2047s", method, url);
      if(garlic_lifecycle_http(sock,method,url,req,(size_t)n))return NULL;
 
+     if (!strncmp(url, "/api/cloud/garlicsaves/", sizeof("/api/cloud/garlicsaves/")-1)) {
+         gs_local_action(sock, method, url, req); close(sock); return NULL;
+     }
+     if (!strcmp(url, "/api/cloud/google/test") || !strcmp(url, "/api/settings/cloud/oauth") ||
+          (!strcmp(url, "/api/settings/cloud") && strcmp(method, "GET"))) {
+         if (strcmp(method, "POST") || !gs_local_request(sock, req)) {
+             gs_local_response(sock, "403 Forbidden", "{\"error\":\"Use the PS5 web interface.\"}");
+             close(sock); return NULL;
+         }
+         if (!strcmp(url, "/api/cloud/google/test")) {
+             cloud_send_drive_direct_test(sock); close(sock); return NULL;
+         }
+     }
      if (strcmp(method, "OPTIONS") == 0) {
          http_send(sock, "204 No Content", "text/plain", NULL, 0);
          close(sock);
@@ -5969,7 +6141,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          return NULL;
      }
 
-     if (strcmp(method, "GET") == 0 && strcmp(url, "/api/settings/cloud/oauth") == 0) {
+     if (strcmp(method, "POST") == 0 && strcmp(url, "/api/settings/cloud/oauth") == 0) {
          cloud_send_oauth_settings(sock);
          close(sock);
          return NULL;
@@ -5985,13 +6157,29 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          return NULL;
      }
 
-     if (strcmp(method, "GET") == 0 && strncmp(url, "/api/cloud/upload_title", 23) == 0) {
+     if ((!strcmp(method, "GET") || !strcmp(method, "POST")) && strncmp(url, "/api/cloud/upload_title", 23) == 0) {
+         cloud_config_t settings;
+         char config_err[128] = {0};
+         int external = cloud_read_settings(&settings, config_err, sizeof(config_err)) == 0 &&
+             (settings.targets.garlicsaves_enabled || (settings.targets.drive_enabled && !strcmp(settings.drive.mode, "direct")));
+         if ((external || !strcmp(method, "POST")) && (strcmp(method, "POST") || !gs_local_request(sock, req))) {
+             gs_local_response(sock, "403 Forbidden", "{\"error\":\"Use the PS5 web interface.\"}");
+             close(sock); return NULL;
+         }
          cloud_begin_upload_title(sock, url);
          close(sock);
          return NULL;
      }
 
-     if (strcmp(method, "GET") == 0 && strncmp(url, "/api/cloud/upload", 17) == 0) {
+     if ((!strcmp(method, "GET") || !strcmp(method, "POST")) && strncmp(url, "/api/cloud/upload", 17) == 0) {
+         cloud_config_t settings;
+         char config_err[128] = {0};
+         int external = cloud_read_settings(&settings, config_err, sizeof(config_err)) == 0 &&
+             (settings.targets.garlicsaves_enabled || (settings.targets.drive_enabled && !strcmp(settings.drive.mode, "direct")));
+         if ((external || !strcmp(method, "POST")) && (strcmp(method, "POST") || !gs_local_request(sock, req))) {
+             gs_local_response(sock, "403 Forbidden", "{\"error\":\"Use the PS5 web interface.\"}");
+             close(sock); return NULL;
+         }
          cloud_begin_upload_save(sock, url);
          close(sock);
          return NULL;
@@ -7340,7 +7528,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          cloud_send_settings(sock);
          return;
      }
-     if (strcmp(method, "GET") == 0 && strcmp(url, "/api/settings/cloud/oauth") == 0) {
+     if (strcmp(method, "POST") == 0 && strcmp(url, "/api/settings/cloud/oauth") == 0) {
          cloud_send_oauth_settings(sock);
          return;
      }
@@ -7352,12 +7540,6 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      /* GET /api/cloud/status -> redacted config + background job status */
      if (strcmp(method, "GET") == 0 && strcmp(url, "/api/cloud/status") == 0) {
          cloud_send_status(sock);
-         return;
-     }
-
-     /* Direct Google Drive OAuth placeholders: direct mode needs a TLS backend in this payload. */
-     if (strcmp(method, "GET") == 0 && strncmp(url, "/api/cloud/google/", 18) == 0) {
-         http_json(sock, "{\"error\":\"Direct Google Drive OAuth needs HTTPS/TLS support not available in this payload build\",\"direct_drive_supported\":false}");
          return;
      }
 

@@ -1,4 +1,7 @@
 window.GARLIC_I18N['ru'] = {
+    'settings.cloud_profile_targets': 'Отдельный ZIP для каждого профиля и формата. Архив отправляется во все выбранные места назначения.',
+    'settings.direct_live': 'Напрямую с PS5 (HTTPS)',
+    'settings.direct_profile_note': 'Загрузка напрямую по HTTPS в папку игры и профиля, без браузера. Требуется OAuth2. Сохраните настройки перед проверкой.',
     'bulk.all': 'Все',
     'bulk.cloud': 'Облако',
     'bulk.decrypted': 'Расшифрованные',

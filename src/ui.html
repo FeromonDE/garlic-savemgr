@@ -665,7 +665,15 @@
       #bulkAllProfiles { grid-column: span 2 }
       .bulk-bar .bulk-count { text-align: left }
     }
-  </style>
+  
+    .online-sources { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:12px; }
+    .backup-row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; border:1px solid var(--bd); border-radius:8px; padding:10px; margin:8px 0; }
+    .backup-row small { display:block; font-size:11px; color:var(--dm); }
+    #dbSearch { margin-bottom:10px; }
+    #dbSearch select { background:var(--s1); color:var(--tx); border:1px solid var(--bd); border-radius:8px; padding:8px; margin:6px; }
+    #dbSlots label { display:block; text-align:left; padding:8px; overflow-wrap:anywhere; }
+    .savedb-description { white-space:pre-wrap; overflow-wrap:anywhere; }
+</style>
 </head>
 <body>
 
@@ -1149,6 +1157,9 @@ async function showMobileSaveList() {
 /* ── User selector ─────────────────────────────────── */
 let users = [];
 let curUid = '';
+function profileLabel(uid) {
+  return users.find(u => u.id === uid)?.name || uid || '—';
+}
 
 async function loadUsers() {
   try {
@@ -1516,6 +1527,7 @@ function renderCt() {
       + '<br>' + t('import.ps4_owner_hint', 'PS4: ownership recovery is attempted automatically. If incomplete, import continues with a warning.') + '</div>'
       + '<button class="bbtn" onclick="browseFolder()" style="margin-right:8px">' + t('drop.browse_folder', 'Browse Folder') + '</button>'
       + '<button class="bbtn" onclick="browseEncFile()">' + t('drop.browse_files', 'Browse File') + '</button></div>';
+    c.insertAdjacentHTML('beforeend', '<div style="width:100%;margin-top:16px"><button class="btn" onclick="garlicBrowse()">GarlicSaves Cloud</button><div id="garlicRestore" aria-live="polite" style="margin-top:10px;width:100%;text-align:left;overflow-wrap:anywhere"></div></div>');
     setupImportDZ('dz');
 
   } else if (tab === 'online') {
@@ -1560,6 +1572,192 @@ function languageSettingsHtml() {
     + '</div>'
     + '<div id="cloudSettings"><div class="empty">' + t('settings.loading', 'Loading settings...') + '</div></div>'
     + '</div>';
+}
+
+/* GarlicSaves credentials stay in the payload. Only a public approval code,
+ * backup metadata and the selected archive reach this page. */
+const garlicHeaders = {'X-Garlic-Local': '1'};
+let garlicConnectAttempt = 0;
+
+async function garlicCall(action, uid, id = '') {
+  if (!uid) throw new Error(t('garlic.select_user', 'Select a PS5 user first.'));
+  const query = new URLSearchParams({uid, id});
+  const r = await fetch('/api/cloud/garlicsaves/' + action + '?' + query, {
+    method: 'POST', headers: garlicHeaders, cache: 'no-store'
+  });
+  if (action.endsWith('download') && r.ok && r.headers.get('content-type') === 'application/zip') return r.blob();
+  const data = await r.json();
+  if (!r.ok || data.error) throw new Error(data.error || t('garlic.failed', 'GarlicSaves request failed.'));
+  return data;
+}
+
+async function garlicConnection(action, savedb = false) {
+  const status = $(savedb ? 'dbStatus' : 'garlicStatus'), uid = curUid;
+  const prefix = savedb ? 'db' : '';
+  if (!status) return;
+  const attempt = ++garlicConnectAttempt;
+  const current = () => status.isConnected && curUid === uid && attempt === garlicConnectAttempt;
+  status.textContent = t('garlic.checking', 'Checking GarlicSaves…');
+  try {
+    if (action === 'connect') {
+      if (savedb) $('dbConnect').hidden = true;
+      const {code} = await garlicCall(prefix + 'connect', uid);
+      if (!current()) return;
+      status.textContent = t('garlic.approve', 'Approve this PS5 in GarlicSaves using code') + ' ';
+      const link = document.createElement('a');
+      link.href = 'https://garlicsaves.com/device?code=' + encodeURIComponent(code);
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.dir = 'ltr';
+      link.textContent = code;
+      status.append(link);
+      while (current()) {
+        await new Promise(resolve => setTimeout(resolve, 3500));
+        if (!current()) return;
+        if (!(await garlicCall(prefix + 'poll', uid)).pending) break;
+      }
+    } else if (action === 'disconnect') {
+      if (!await showConfirmModal(esc(t('garlic.disconnect_confirm', 'Disconnect GarlicSaves for {profile}?', {profile: profileLabel(uid)})), t('garlic.disconnect', 'Disconnect'))) {
+        if (current()) savedb ? loadSaveDb() : await garlicConnection('list');
+        return;
+      }
+      if (!current()) return;
+      await garlicCall(prefix + 'disconnect', uid);
+    }
+    if (!current()) return;
+    if (savedb) return loadSaveDb();
+    const data = await garlicCall('list', uid);
+    if (!current()) return;
+    status.textContent = data.connected === false ? t('garlic.start', 'Connect this PS5 user to get started.')
+      : (data.write ? t('garlic.connected', 'Connected') : t('garlic.read_only', 'Read-only'))
+        + ' · ' + t('garlic.used', '{used} of {quota} used', {used: fmtB(data.used), quota: fmtB(data.quota)});
+    $('garlicConnect').hidden = data.connected !== false;
+    $('garlicDisconnect').hidden = data.connected === false;
+    if (action === 'disconnect') status.textContent = t('garlic.disconnected', 'Disconnected for this PS5 user.');
+  } catch (e) {
+    if (current()) {
+      status.textContent = e.message;
+      if (savedb) $('dbConnect').hidden = false;
+    }
+  }
+}
+
+async function garlicBrowse() {
+  if (bsy || bulkRunning || cloudBusy || mt) return log(t('import.busy_restore', 'Finish the current operation and unmount before restoring.'), 'err');
+  const uid = curUid, panel = $('garlicRestore');
+  panel.textContent = t('import.loading_backups', 'Loading GarlicSaves backups…');
+  try {
+    const data = await garlicCall('list', uid);
+    if (!panel.isConnected || curUid !== uid) return;
+    if (data.connected === false) {
+      panel.textContent = t('import.connect_first', 'Connect this PS5 profile to GarlicSaves to see its private backups.');
+      const settings = document.createElement('button');
+      settings.className = 'bbtn';
+      settings.textContent = t('settings.title', 'Settings');
+      settings.onclick = () => switchTab('settings');
+      panel.append(document.createElement('br'), settings);
+      return;
+    }
+    const rows = (data.backups || []).filter(b => b.state === 'ready' && typeof b.name === 'string' && b.name.endsWith('~' + uid + '.zip'));
+    panel.textContent = rows.length ? t('import.choose_backup', 'Choose a backup for {profile}', {profile: profileLabel(uid)})
+      : t('import.no_backups', 'No completed ZIP backups found.');
+    for (const row of rows) {
+      const item = document.createElement('div');
+      item.className = 'backup-row';
+      const name = document.createElement('div');
+      const title = document.createElement('strong');
+      title.textContent = row.name.slice(0, -13) + '.zip';
+      const meta = document.createElement('small');
+      meta.textContent = [row.title_id, fmtB(row.size_bytes), String(row.created_at || '').slice(0, 10)].filter(Boolean).join(' · ');
+      name.append(title, meta);
+      const button = document.createElement('button');
+      button.className = 'bbtn';
+      button.disabled = row.size_bytes > 512 * 1024 * 1024;
+      button.textContent = button.disabled ? t('import.limit', 'Over 512 MiB') : t('import.choose_slots', 'Choose slots');
+      button.onclick = () => garlicPreview(row, uid, panel);
+      item.append(name, button);
+      panel.append(item);
+    }
+  } catch (e) {
+    if (panel.isConnected) panel.textContent = e.message;
+  }
+}
+
+async function garlicSlots(blob, title) {
+  if (!/^(PPSA|CUSA)\d{5}$/.test(title)) throw new Error('Invalid title');
+  const files = await extractOnlineZip(blob);
+  if (files.some(f => /(^|\/)sce_sys\/param\.sfo$/i.test(f._path))) {
+    const names = files.filter(f => /(^|\/)sce_sys\/param\.sfo$/i.test(f._path))
+      .map(f => f._path.split('/').slice(0, -2).join('/') || title || t('import.decrypted', 'Decrypted save'));
+    const groups = groupOnlineSaves(files);
+    if (groups.reduce((n, g) => n + g.length, 0) !== files.length) throw new Error(t('import.outside', 'Unexpected files outside the save folders.'));
+    for (const group of groups) {
+      const platform = await detectEncryptPlatform(group);
+      if (platform.titleId !== title) throw new Error('Backup title mismatch');
+      await preparePfsFiles(group, title, platform.isPS4, platform, false);
+    }
+    return groups.map((group, i) => ({imgFile: {name: names[i]}, files: group, folderName: names[i]}));
+  }
+  const saves = await collectEncryptedSaves(files);
+  if (!saves.length || saves.some(s => s.error || !/^sdimg_/i.test(s.imgFile.name) ||
+      (title && s.isPS4 !== title.startsWith('CUSA')) ||
+      (title && !s.imgFile._path.startsWith(title + '/')) ||
+      (s.binFile && s.binFile.size < 96)) ||
+      saves.reduce((n, s) => n + (s.binFile ? 2 : 1), 0) !== files.length) {
+    throw new Error(t('import.bad_images', 'Invalid save images or mismatched PS4 keys.'));
+  }
+  return saves;
+}
+
+async function garlicPreview(row, uid, panel) {
+  if (bsy || bulkRunning || cloudBusy || mt || uid !== curUid) return;
+  onlineImporting = true;
+  panel.textContent = t('import.checking', 'Downloading and checking the backup…');
+  try {
+    if (!row.name.endsWith('~' + uid + '.zip')) throw new Error('Wrong profile');
+    const blob = await garlicCall('download', uid, row.id);
+    const slots = await garlicSlots(blob, row.title_id);
+    if (!panel.isConnected || uid !== curUid) return;
+    panel.textContent = t('import.select_restore', 'Select slots to restore to {profile}', {profile: profileLabel(uid)});
+    const back = document.createElement('button');
+    back.className = 'tab';
+    back.textContent = t('import.backups', 'Back to backups');
+    back.onclick = garlicBrowse;
+    panel.append(back);
+    const selected = new Set();
+    const restore = document.createElement('button');
+    restore.className = 'btn grn';
+    restore.textContent = t('import.restore_selected', 'Restore selected');
+    restore.disabled = true;
+    for (const slot of slots) {
+      const label = document.createElement('label');
+      label.style.cssText = 'display:block;padding:10px 0;overflow-wrap:anywhere;cursor:pointer';
+      const choice = document.createElement('input');
+      choice.type = 'checkbox';
+      choice.onchange = () => {
+        if (choice.checked) selected.add(slot);
+        else selected.delete(slot);
+        restore.disabled = !selected.size;
+      };
+      label.append(choice, ' ' + slot.imgFile.name);
+      panel.append(label);
+    }
+    restore.onclick = async () => {
+      const chosen = slots.filter(slot => selected.has(slot));
+      if (!chosen.length || !await showConfirmModal(
+        esc(t('import.confirm_restore', 'Restore selected saves ({count}) to {profile}?', {count: chosen.length, profile: profileLabel(uid)})), t('import.restore', 'Restore'))) return;
+      if (curUid !== uid || !panel.isConnected || bsy || bulkRunning || cloudBusy || mt) return;
+      onlineImporting = true;
+      try {
+        await runSaveBatch([blob], 'Import', save => importSave(save, false), async () => chosen);
+      } finally {
+        onlineImporting = false;
+      }
+    };
+    panel.append(restore);
+  } catch (e) {
+    if (panel.isConnected) panel.textContent = e.message;
+  } finally { onlineImporting = false; }
 }
 
 async function renderSettings() {
@@ -1633,17 +1831,24 @@ async function renderSettings() {
       + settingsInput('setTargetKeepLast', t('settings.keep_last', 'Keep last N backups per title (0 = keep all)'), String(targets.keep_last || 0), 'number', 'min="0" max="1000" step="1"')
       + '<div style="font-size:10px;color:var(--dm);margin:-4px 0 8px">' + t('settings.keep_last_help', 'Applies to Local and USB folders. After a successful backup, older ZIPs of the same title/save are deleted. FTP and Google Drive are not affected.') + '</div>'
       + '<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--tx);font-weight:700;margin-top:10px">'
-      + '<input id="setTargetFtp" type="checkbox" ' + (ftpTarget.enabled || (!targets.ftp && cfg.provider === 'ftp') ? 'checked' : '') + ' style="accent-color:var(--ac);width:16px;height:16px"> FTP</label>'
+      + '<input id="setTargetFtp" onchange="updateSettingsVisibility()" type="checkbox" ' + (ftpTarget.enabled || (!targets.ftp && cfg.provider === 'ftp') ? 'checked' : '') + ' style="accent-color:var(--ac);width:16px;height:16px"> FTP</label>'
       + '<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--tx);font-weight:700;margin-top:10px">'
-      + '<input id="setTargetDrive" type="checkbox" ' + (driveTarget.enabled || (!targets.google_drive && cfg.provider === 'google_drive') ? 'checked' : '') + ' style="accent-color:var(--ac);width:16px;height:16px"> ' + t('settings.drive_browser', 'Google Drive browser upload') + '</label>'
-      + '<div style="font-size:11px;color:var(--dm);margin-top:6px">' + t('settings.destinations_help', 'Automatic backups use the chosen format and write one ZIP per console profile to every enabled destination. Manual Cloud backups stay encrypted. Drive uploads are handled by the browser queue.') + '</div>'
+      + '<input id="setTargetDrive" onchange="updateSettingsVisibility()" type="checkbox" ' + (driveTarget.enabled || (!targets.google_drive && cfg.provider === 'google_drive') ? 'checked' : '') + ' style="accent-color:var(--ac);width:16px;height:16px"> ' + 'Google Drive' + '</label>'
+      + '<div style="font-size:11px;color:var(--dm);margin-top:6px">' + t('settings.cloud_profile_targets', 'One ZIP per profile and backup format. Each ZIP goes to every enabled destination.') + '</div>'
+      + '</div>'
+      + '<div style="margin-top:14px;border:1px solid var(--bd);border-radius:8px;padding:12px">'
+      + '<label><input id="setTargetGarlicSaves" type="checkbox" ' + (targets.garlicsaves?.enabled ? 'checked' : '') + '> GarlicSaves Cloud</label>'
+      + '<p>' + t('import.destination', 'Profile') + ': ' + esc(profileLabel(curUid)) + '</p>'
+      + '<div id="garlicStatus" role="status" style="overflow-wrap:anywhere"></div>'
+      + '<button id="garlicConnect" class="btn" onclick="garlicConnection(\'connect\')">' + t('garlic.connect', 'Connect') + '</button>'
+      + ' <button id="garlicDisconnect" class="btn" hidden onclick="garlicConnection(\'disconnect\')">' + t('garlic.disconnect', 'Disconnect') + '</button>'
       + '</div>'
       + '<div id="driveSettings" style="margin-top:14px">'
       + '<div style="font-size:13px;font-weight:700;color:var(--tx);margin-bottom:8px">Google Drive</div>'
       + '<label style="display:block;margin:8px 0 4px;font-size:10px;color:var(--dm);font-weight:700;text-transform:uppercase;letter-spacing:1px">' + t('settings.mode', 'Mode') + '</label>'
       + '<select id="setDriveMode" onchange="updateSettingsVisibility()" style="width:100%;background:var(--bg);border:1px solid var(--bd);color:var(--tx);padding:8px 10px;border-radius:8px">'
       + '<option value="browser"' + ((gd.mode || 'browser') === 'browser' ? ' selected' : '') + '>' + t('settings.browser_assisted', 'Browser Assisted') + '</option>'
-      + '<option value="direct"' + (gd.mode === 'direct' ? ' selected' : '') + '>' + t('settings.direct_ps5', 'Direct PS5 (requires TLS backend)') + '</option>'
+      + '<option value="direct"' + (gd.mode === 'direct' ? ' selected' : '') + '>' + t('settings.direct_live', 'Direct PS5 (HTTPS)') + '</option>'
       + '</select>'
       + settingsInput('setDriveFolder', t('settings.folder_id', 'Folder ID (required)'), gd.folder_id || '')
       + '<label style="display:block;margin:8px 0 4px;font-size:10px;color:var(--dm);font-weight:700;text-transform:uppercase;letter-spacing:1px">' + t('settings.browser_auth', 'Browser Upload Auth') + '</label>'
@@ -1666,7 +1871,7 @@ async function renderSettings() {
       + '<input id="setDriveSaveSa" type="checkbox" style="accent-color:var(--ac);width:16px;height:16px"> ' + t('settings.save_service_ps5', 'Also save service account to PS5 config') + '</label>'
       + '<div style="font-size:11px;color:var(--dm);margin-top:6px">' + t('settings.service_account_help', 'Service accounts can upload only to Shared Drives or Workspace delegated drives. For normal My Drive folders, use OAuth2 above.') + '</div>'
       + '</div>'
-      + '<div id="directNote" style="font-size:11px;color:#c89b00;margin-top:8px">' + t('settings.direct_note', 'Direct PS5 Google Drive is configured here, but this payload build reports direct_drive_supported=false until a TLS backend is available.') + '</div>'
+      + '<div id="directNote" style="font-size:11px;color:#c89b00;margin-top:8px">' + t('settings.direct_profile_note', 'Direct: uploads without the browser via HTTPS into title/profile folders. OAuth2 required. Save settings before testing.') + '</div>'
       + '</div>'
       + '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px">'
       + '<button class="btn grn" onclick="saveCloudSettings()">' + t('settings.save_settings', 'Save Settings') + '</button>'
@@ -1676,6 +1881,7 @@ async function renderSettings() {
       + '</div>'
       + '</div>';
     updateSettingsVisibility();
+    garlicConnection('list');
     refreshAutoStatus();
     if (window.autoStatusTimer) clearInterval(window.autoStatusTimer);
     window.autoStatusTimer = setInterval(refreshAutoStatus, 5000);
@@ -1688,14 +1894,18 @@ async function renderSettings() {
 }
 
 function updateSettingsVisibility() {
-  const p = $('setProvider') ? $('setProvider').value : 'ftp';
-  const m = $('setDriveMode') ? $('setDriveMode').value : 'browser';
-  const a = $('setDriveAuth') ? $('setDriveAuth').value : 'service_account';
-  if ($('ftpSettings')) $('ftpSettings').style.display = p === 'ftp' ? 'block' : 'none';
-  if ($('driveSettings')) $('driveSettings').style.display = p === 'google_drive' ? 'block' : 'none';
-  if ($('driveOAuthRefreshSettings')) $('driveOAuthRefreshSettings').style.display = (p === 'google_drive' && a === 'oauth_refresh') ? 'block' : 'none';
-  if ($('driveSaSettings')) $('driveSaSettings').style.display = (p === 'google_drive' && a === 'service_account') ? 'block' : 'none';
-  if ($('directNote')) $('directNote').style.display = (p === 'google_drive' && m === 'direct') ? 'block' : 'none';
+  const ftp = $('setTargetFtp')?.checked, drive = $('setTargetDrive')?.checked;
+  const direct = $('setDriveMode')?.value === 'direct';
+  const auth = $('setDriveAuth');
+  if (auth) {
+    auth.querySelector('option[value="service_account"]').disabled = direct;
+    if (direct && auth.value === 'service_account') auth.value = 'oauth_refresh';
+  }
+  $('ftpSettings').style.display = ftp ? 'block' : 'none';
+  $('driveSettings').style.display = drive ? 'block' : 'none';
+  $('driveOAuthRefreshSettings').style.display = drive && auth?.value === 'oauth_refresh' ? 'block' : 'none';
+  $('driveSaSettings').style.display = drive && !direct && auth?.value === 'service_account' ? 'block' : 'none';
+  $('directNote').style.display = drive && direct ? 'block' : 'none';
 }
 
 function normalizeDriveToken(token) {
@@ -1747,6 +1957,7 @@ async function saveCloudSettings() {
       },
       ftp: { enabled: $('setTargetFtp').checked },
       google_drive: { enabled: $('setTargetDrive').checked },
+      garlicsaves: { enabled: $('setTargetGarlicSaves').checked },
       keep_last: Math.min(1000, Math.max(0, parseInt($('setTargetKeepLast').value || '0', 10) || 0))
     },
     google_drive: {
@@ -1772,7 +1983,7 @@ async function saveCloudSettings() {
   try {
     const r = await fetch('/api/settings/cloud', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...garlicHeaders },
       body: JSON.stringify(cfg)
     });
     const d = await r.json();
@@ -2123,6 +2334,13 @@ async function driveAccessToken(cfg) {
 
 async function testDriveAccess() {
   try {
+    if ($('setDriveMode')?.value === 'direct') {
+      const r = await fetch('/api/cloud/google/test', {method:'POST', headers:garlicHeaders});
+      const result = await r.json();
+      if (!r.ok || !result.ok) throw new Error(result.error || 'Direct Drive test failed');
+      log(result.message, 'ok');
+      return;
+    }
     const cfg = await loadCloudConfigForAction();
     const token = await driveAccessToken(cfg);
     const folderId = ($('setDriveFolder') ? $('setDriveFolder').value.trim() : ((cfg.google_drive || {}).folder_id || ''));
@@ -3080,14 +3298,194 @@ async function loadOnlineGames() {
   } catch (e) { onlineError = e.message; }
   finally {
     onlineLoading = false;
-    if (tab === 'online' && !onlineImporting) renderOnline();
+    if (tab === 'online' && !onlineImporting && onlineSource === 'apollo') renderOnline();
+  }
+}
+
+let onlineSource = 'apollo';
+let savedbQuery = '', savedbPlatform = '', savedbPage = 1;
+
+function onlineSources() {
+  return '<div class="online-sources">'
+    + ['savedb', 'apollo'].map(source => '<button class="tab' + (source === onlineSource ? ' active' : '')
+      + '" aria-pressed="' + (source === onlineSource) + '" onclick="selectOnlineSource(\'' + source + '\')">'
+      + (source === 'savedb' ? t('db.source', 'GarlicSaves Save DB') : 'Apollo · PS4') + '</button>').join('') + '</div>';
+}
+
+function selectOnlineSource(source) {
+  if (onlineImporting || onlineWorking) return;
+  onlineSource = source;
+  renderOnline();
+}
+
+function renderSaveDb() {
+  $('ct').innerHTML = '<div class="online-page">' + onlineSources()
+    + '<div class="online-heading"><div><h2>' + t('db.name', 'Save DB') + '</h2>'
+    + '<p>' + t('db.notice', 'Community saves for PS4 and PS5. Quality varies. Back up your own save before importing.') + '</p>'
+    + '<p>' + t('import.destination', 'Destination') + ' ' + esc(profileLabel(curUid)) + '</p></div>'
+    + '<button id="dbDisconnect" class="tab" hidden>' + t('garlic.disconnect', 'Disconnect') + '</button></div>'
+    + '<form id="dbSearch" hidden><input class="online-search" id="dbQuery" type="search" maxlength="100"'
+    + ' placeholder="' + esc(t('db.query', 'Game, title ID or description')) + '" aria-label="' + esc(t('db.search_label', 'Search Save DB')) + '" value="' + esc(savedbQuery) + '">'
+    + '<select id="dbPlatform" aria-label="' + esc(t('db.platform', 'Platform')) + '"><option value="">' + t('db.all', 'All platforms') + '</option>'
+    + '<option>PS5</option><option>PS4</option></select><button class="btn">' + t('db.search', 'Search') + '</button></form>'
+    + '<div id="dbStatus" role="status" aria-live="polite"></div>'
+    + '<button id="dbConnect" class="btn" hidden>' + t('db.connect', 'Connect to Save DB') + '</button>'
+    + '<div id="online-list"></div><div id="dbPages" class="online-sources"></div></div>';
+  $('dbPlatform').value = savedbPlatform;
+  $('dbSearch').onsubmit = e => {
+    e.preventDefault();
+    savedbQuery = $('dbQuery').value.trim();
+    savedbPlatform = $('dbPlatform').value;
+    savedbPage = 1;
+    loadSaveDb();
+  };
+  $('dbConnect').onclick = () => garlicConnection('connect', true);
+  $('dbDisconnect').onclick = () => garlicConnection('disconnect', true);
+  loadSaveDb();
+}
+
+function renderSaveDescription(element, description) {
+  element.textContent = typeof description === 'string' ? description : '';
+}
+async function loadSaveDb() {
+  const status = $('dbStatus'), uid = curUid;
+  const query = JSON.stringify({q: savedbQuery, platform: savedbPlatform, page: savedbPage});
+  status.dataset.query = query;
+  const current = () => status.isConnected && uid === curUid && status.dataset.query === query;
+  $('online-list').replaceChildren();
+  $('dbPages').replaceChildren();
+  status.textContent = t('db.loading', 'Loading Save DB…');
+  try {
+    const data = await garlicCall('dbcatalog', uid, query);
+    if (!current()) return;
+    const linked = data.connected !== false;
+    $('dbConnect').hidden = linked;
+    $('dbDisconnect').hidden = !linked;
+    $('dbSearch').hidden = !linked;
+    if (!linked) {
+      status.textContent = t('db.signin', 'Sign in to GarlicSaves to browse and import community saves.');
+      return;
+    }
+    if (!Array.isArray(data.entries)) throw new Error(t('db.invalid', 'Invalid Save DB response.'));
+    status.textContent = data.entries.length ? '' : t('db.empty', 'No saves found.');
+    for (const item of data.entries) {
+      if (!Number.isSafeInteger(item.id) || item.id < 1 || !/^(CUSA|PPSA)\d{5}$/.test(item.title_id)) continue;
+      const row = document.createElement('article');
+      row.className = 'online-row';
+      row.innerHTML = '<header class="online-card-header"><div class="online-game"><strong>'
+        + esc(item.title || item.title_id) + '</strong><span class="online-badge">'
+        + (item.title_id.startsWith('PPSA') ? 'PS5' : 'PS4') + '</span> ' + item.title_id
+        + '</div><span class="online-save-count">' + t('db.score', '{score} points', {score: Number(item.score || 0)}) + '</span></header>'
+        + '<div class="online-save"><div class="online-descriptions savedb-description"></div>'
+        + '<div class="online-actions"><button class="btn">' + t('nav.import', 'Import') + '</button></div></div>';
+      renderSaveDescription(row.querySelector('.savedb-description'), item.description);
+      row.querySelector('button').onclick = () => previewSaveDb(item, uid);
+      $('online-list').append(row);
+    }
+    if (data.has_next || savedbPage > 1) {
+      for (const [label, delta, disabled] of [[t('db.previous', 'Previous'), -1, savedbPage === 1], [t('db.next', 'Next'), 1, !data.has_next]]) {
+        const button = document.createElement('button');
+        button.className = 'tab';
+        button.disabled = disabled;
+        button.textContent = label;
+        button.onclick = () => { savedbPage += delta; loadSaveDb(); };
+        $('dbPages').append(button);
+        if (delta === -1) $('dbPages').append(t('db.page', 'Page {page}', {page: savedbPage}));
+      }
+    }
+  } catch (e) {
+    if (current()) {
+      status.textContent = e.message;
+      $('dbDisconnect').hidden = false;
+    }
+  }
+}
+
+async function savedbSlots(blob, title) {
+  const files = await extractOnlineZip(blob);
+  const groups = groupOnlineSaves(files);
+  if (groups.reduce((count, group) => count + group.length, 0) !== files.length)
+    throw new Error(t('import.outside', 'Unexpected files outside the save folders.'));
+  const slots = new Set();
+  for (const group of groups) {
+    const sfo = group.find(file => /\/sce_sys\/param\.sfo$/i.test(file._path));
+    const metadata = Object.fromEntries(parseSfo(await sfo.arrayBuffer()).entries.map(e => [e.key, e.value]));
+    const slot = metadata.SAVEDATA_DIRECTORY;
+    if (metadata.TITLE_ID !== title || typeof slot !== 'string' || !/^[\w.-]{1,64}$/.test(slot)
+        || slot === '.' || slot === '..' || slots.has(slot.toLowerCase()))
+      throw new Error(t('db.bad_slots', 'This archive contains an invalid title or duplicate save slot.'));
+    slots.add(slot.toLowerCase());
+    const platform = await detectEncryptPlatform(group);
+    await preparePfsFiles(group, platform.titleId, platform.isPS4, platform, false);
+    group.slot = slot;
+  }
+  return groups;
+}
+
+async function previewSaveDb(item, uid) {
+  if (bsy || bulkRunning || cloudBusy || onlineImporting || uid !== curUid) return;
+  if (mt) return log(t('db.unmount', 'Unmount the current save before importing.'), 'err');
+  onlineImporting = true;
+  bsy = true;
+  try {
+    renderImportStage(t('online.downloading_save', 'Downloading save'), '', 'loading');
+    const blob = await garlicCall('dbdownload', uid, item.id + ':' + item.title_id);
+    const groups = await savedbSlots(blob, item.title_id);
+    const c = $('ct');
+    c.className = 'ct import-stage';
+    c.innerHTML = '<div class="drop"><h2>' + esc(item.title || item.title_id) + '</h2>'
+      + '<div class="import-detail">' + item.title_id + ' · ' + esc(profileLabel(uid)) + '</div>'
+      + '<div id="dbSlots"></div><div class="import-result-actions">'
+      + '<button id="dbInstall" class="btn" disabled>' + t('db.install', 'Import selected') + '</button>'
+      + '<button class="tab" id="dbCancel">' + t('common.cancel', 'Cancel') + '</button></div></div>';
+    const selected = new Set();
+    for (const group of groups) {
+      const label = document.createElement('label');
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.onchange = () => {
+        if (input.checked) selected.add(group);
+        else selected.delete(group);
+        $('dbInstall').disabled = !selected.size;
+      };
+      label.append(input, ' ' + group.slot);
+      $('dbSlots').append(label);
+    }
+    const confirmed = await new Promise(resolve => {
+      $('dbCancel').onclick = () => resolve(false);
+      $('dbInstall').onclick = () => resolve(true);
+    });
+    if (!confirmed || uid !== curUid) return renderOnline();
+    if (!await showConfirmModal(esc(t('import.confirm_restore', 'Restore selected saves ({count}) to {profile}?', {count:selected.size,profile:profileLabel(uid)})), t('import.restore','Restore'))) return renderOnline();
+    for (const group of groups.filter(g => selected.has(g))) {
+      let result;
+      try {
+        result = await importDropOne(group, group.slot, false, false);
+      } catch (e) {
+        await unmountUploadedSave().catch(cleanup => log(cleanup.message, 'err'));
+        throw e;
+      }
+      if (!result) {
+        renderImportStage(t('import.cancelled', 'Import cancelled'), t('db.skipped', 'The selected slot was skipped.'), 'cancelled', onlineImportBackButton());
+        break;
+      }
+    }
+    await load();
+  } catch (e) {
+    log(t('online.error', 'Online save: {error}', {error: e.message}), 'err');
+    renderImportStage(t('online.import_failed', 'Import failed'), esc(e.message), 'error', onlineImportBackButton());
+  } finally {
+    onlineImporting = false;
+    bsy = false;
+    renderTB();
   }
 }
 
 function renderOnline() {
   const c = $('ct');
   c.className = 'ct';
-  c.innerHTML = '<div class="online-page">'
+  if (onlineSource === 'savedb') return renderSaveDb();
+  c.innerHTML = '<div class="online-page">' + onlineSources()
     + '<div class="online-heading"><div><h2>Online Saves <span class="online-badge">PS4</span></h2>'
     + '<p>Community saves from <a href="https://github.com/bucanero/apollo-saves/tree/master/PS4" target="_blank" rel="noopener noreferrer">Apollo Save Database</a>.</p>'
     + '<p>Import installs to the selected console user. Download as zip saves to this device only.</p></div>'
@@ -3105,7 +3503,7 @@ function renderOnline() {
 }
 
 function renderOnlineRows() {
-  if (!$('online-list')) return;
+  if (onlineSource !== 'apollo' || !$('online-list')) return;
   if (onlineObserver) onlineObserver.disconnect();
   onlineLoadQueue = [];
   if (onlineError || onlineLoading) $('online-status').textContent = onlineError || 'Loading Apollo games…';
@@ -3532,14 +3930,14 @@ async function prepareImportSaves(files) {
   return saves;
 }
 
-async function importSave(save) {
-  if (save.files) return importDropOne(save.files, save.folderName, save.isPS4, true);
+async function importSave(save, local = true) {
+  if (save.files) return importDropOne(save.files, save.folderName, save.isPS4, local);
   return importEncryptedOne(save);
 }
 
 async function importEncrypted(files) {
   if (!curUid) { log('Select a console user before importing', 'err'); return; }
-  return runSaveBatch(files, 'Import', importSave, prepareImportSaves);
+  return runSaveBatch(files, 'Import', save => importSave(save, true), prepareImportSaves);
 }
 
 async function importEncryptedOne(save) {
@@ -5052,7 +5450,7 @@ async function loadCloudConfigForAction() {
   if (d.error) throw new Error(d.error);
   const cfg = d.config || { provider: 'ftp' };
   try {
-    const sr = await fetch('/api/settings/cloud/oauth');
+    const sr = await fetch('/api/settings/cloud/oauth', {method: 'POST', headers: garlicHeaders, cache: 'no-store'});
     const sd = await sr.json();
     if (!sd.error) cfg.google_drive = Object.assign({}, cfg.google_drive || {}, sd);
   } catch (e) {}
@@ -5105,7 +5503,7 @@ async function startProfileCloudUpload(path, params, uid) {
   }
   const args = { ...params, mode: 'enc' };
   const query = allProfiles ? '?' + new URLSearchParams(args).toString() : profileQuery(args, uid);
-  const r = await fetch(path + query, { cache: 'no-store' });
+  const r = await fetch(path + query, { method: 'POST', headers: garlicHeaders, cache: 'no-store' });
   const result = await r.json();
   if (!r.ok || result.error) throw new Error(result.error || 'Cloud backup could not start');
 }
@@ -5115,6 +5513,8 @@ function hasPs5BackupTargets(cfg) {
   return !!((targets.local && targets.local.enabled)
     || (targets.usb && targets.usb.enabled)
     || (targets.ftp && targets.ftp.enabled)
+    || targets.garlicsaves?.enabled
+    || (targets.google_drive?.enabled && cfg.google_drive?.mode === 'direct')
     || (!targets.ftp && cfg.provider === 'ftp'));
 }
 
